@@ -6,8 +6,9 @@ const createNotification = require("../utils/notification");
 const PlatformWallet = require("../models/PlatformWallet");
 const Wallet = require("../models/Wallet");
 const Transaction = require("../models/Transaction");
-
+const Escrow = require("../models/Escrow");
 const crypto = require("crypto");
+const { reconcileApplicationAcceptance } = require("../services/paymentReconciliationService");
 
 exports.applyForJob = async (req, res) => {
     try {
@@ -85,95 +86,205 @@ exports.acceptApplication = async (req, res) => {
     let session;
     let stage = "initializing";
 
+    // These values are used after the transaction commits.
+    let application;
+    let job;
+
     try {
         stage = "starting MongoDB session";
         session = await mongoose.startSession();
 
-        stage = "starting transaction";
-        session.startTransaction();
-
-        stage = "reading application";
-
         const { applicationId } = req.params;
         const clientId = req.user.id;
 
-        const application = await Application.findOne({
-            _id: applicationId,
-            status: "pending"
-        }).session(session);
+        stage = "running transaction";
 
-        if (!application) {
-            await session.abortTransaction();
-            return res.status(404).json({ success: false, message: "Application not found or no longer pending." });
-        }
+        await session.withTransaction(async () => {
+            // 1. Find the pending application.
+            stage = "reading application";
 
-        let artisanProfile = await ArtisanProfile.findOne({ user: application.artisan }).session(session);
-        if (!artisanProfile) {
-            const created = await ArtisanProfile.create([{
-                user: application.artisan,
-                skills: ["general"],
-                yearsOfExperience: 0,
-                bio: "Profile created when the application was accepted.",
-                location: { type: "Point", coordinates: [3.3792, 6.5244] }
-            }], { session });
-            artisanProfile = created[0];
-        }
+            application = await Application.findOne({
+                _id: applicationId,
+                status: "pending"
+            }).session(session);
 
-        const job = await Job.findOneAndUpdate(
-            { _id: application.job, customer: clientId, status: "open" },
-            {
-                $set: {
-                    status: "assigned",
-                    agreedPrice: application.proposedPrice,
-                    assignedArtisan: artisanProfile._id
+            if (!application) {
+                const error = new Error(
+                    "Application not found or no longer pending."
+                );
+                error.statusCode = 404;
+                throw error;
+            }
+
+            // 2. Find or create the artisan profile.
+            stage = "finding artisan profile";
+
+            let artisanProfile = await ArtisanProfile.findOne({
+                user: application.artisan
+            }).session(session);
+
+            if (!artisanProfile) {
+                const created = await ArtisanProfile.create([{
+                    user: application.artisan,
+                    skills: ["general"],
+                    yearsOfExperience: 0,
+                    bio: "Profile created when the application was accepted.",
+                    location: {
+                        type: "Point",
+                        coordinates: [3.3792, 6.5244]
+                    }
+                }], { session });
+
+                artisanProfile = created[0];
+            }
+
+            // 3. Assign the job only if it is still open
+            // and belongs to this customer.
+            stage = "assigning job";
+
+            job = await Job.findOneAndUpdate(
+                {
+                    _id: application.job,
+                    customer: clientId,
+                    status: "open"
+                },
+                {
+                    $set: {
+                        status: "assigned",
+                        agreedPrice: application.proposedPrice,
+                        assignedArtisan: artisanProfile._id
+                    }
+                },
+                {
+                    new: true,
+                    session
                 }
-            },
-            { new: true, session }
-        );
+            );
 
-        if (!job) {
-            await session.abortTransaction();
-            return res.status(400).json({ success: false, message: "Job is no longer available or unauthorized." });
-        }
+            if (!job) {
+                const error = new Error(
+                    "Job is no longer available or unauthorized."
+                );
+                error.statusCode = 400;
+                throw error;
+            }
 
-        const clientWallet = await Wallet.findOneAndUpdate(
-            { user: clientId, balance: { $gte: application.proposedPrice } },
-            { $inc: { balance: -application.proposedPrice } },
-            { new: true, session }
-        );
+            // 4. Make sure an escrow does not already exist.
+            stage = "checking existing escrow";
 
-        if (!clientWallet) {
-            throw new Error(`Insufficient funds. Please fund your wallet with at least ${application.proposedPrice} NGN.`);
-        }
+            const existingEscrow = await Escrow.findOne({
+                job: job._id
+            }).session(session);
 
-        await PlatformWallet.findOneAndUpdate(
-            { key: "main" },
-            { $inc: { escrowBalance: application.proposedPrice } },
-            { upsert: true, session }
-        );
+            if (existingEscrow) {
+                const error = new Error(
+                    "An escrow record already exists for this job."
+                );
+                error.statusCode = 409;
+                throw error;
+            }
 
-        const escrowRef = `ESC-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
-        await Transaction.create([{
-            user: clientId,
-            job: job._id,
-            amount: application.proposedPrice,
-            type: "job_payment_escrow",
-            status: "successful",
-            reference: escrowRef,
-            description: `Escrow lock for job: ${job.title}`
-        }], { session });
+            // 5. Deduct the customer's wallet balance.
+            stage = "deducting customer wallet";
 
-        application.status = "accepted";
-        await application.save({ session });
+            const clientWallet = await Wallet.findOneAndUpdate(
+                {
+                    user: clientId,
+                    balance: {
+                        $gte: application.proposedPrice
+                    }
+                },
+                {
+                    $inc: {
+                        balance: -application.proposedPrice
+                    }
+                },
+                {
+                    new: true,
+                    session
+                }
+            );
 
-        await Application.updateMany(
-            { job: job._id, _id: { $ne: applicationId }, status: "pending" },
-            { status: "rejected" },
-            { session }
-        );
+            if (!clientWallet) {
+                const error = new Error(
+                    `Insufficient funds. Please fund your wallet with at least ${application.proposedPrice} NGN.`
+                );
+                error.statusCode = 400;
+                throw error;
+            }
 
-        await session.commitTransaction();
+            // 6. Increase the platform's escrow balance.
+            stage = "updating platform wallet";
 
+            await PlatformWallet.findOneAndUpdate(
+                { key: "main" },
+                {
+                    $inc: {
+                        escrowBalance: application.proposedPrice
+                    }
+                },
+                {
+                    upsert: true,
+                    session
+                }
+            );
+
+            // 7. Create the escrow record.
+            stage = "creating escrow";
+
+            const escrowRef = `ESC-${crypto.randomBytes(6)
+                .toString("hex")
+                .toUpperCase()}`;
+
+            await Escrow.create([{
+                job: job._id,
+                client: clientId,
+                artisan: application.artisan,
+                amount: application.proposedPrice,
+                reference: escrowRef,
+                paymentStatus: "paid",
+                escrowStatus: "HELD"
+            }], { session });
+
+            // 8. Create the financial transaction record.
+            stage = "creating transaction record";
+
+            await Transaction.create([{
+                user: clientId,
+                job: job._id,
+                amount: application.proposedPrice,
+                type: "job_payment_escrow",
+                status: "successful",
+                reference: escrowRef,
+                description: `Escrow lock for job: ${job.title}`
+            }], { session });
+
+            // 9. Accept this application.
+            stage = "accepting application";
+
+            application.status = "accepted";
+            await application.save({ session });
+
+            // 10. Reject other pending applications for this job.
+            stage = "rejecting competing applications";
+
+            await Application.updateMany(
+                {
+                    job: job._id,
+                    _id: { $ne: applicationId },
+                    status: "pending"
+                },
+                {
+                    $set: { status: "rejected" }
+                },
+                { session }
+            );
+
+            // Do not commit manually here.
+            // withTransaction() manages commit and eligible retries.
+        });
+
+        // The transaction has successfully committed.
         stage = "sending notification";
 
         try {
@@ -186,41 +297,110 @@ exports.acceptApplication = async (req, res) => {
                 job: job._id
             });
         } catch (notificationError) {
-            console.error("[Application accepted, but notification failed]", notificationError.stack || notificationError);
+            console.error(
+                "[Application accepted, but notification failed]",
+                notificationError.stack || notificationError
+            );
         }
 
-        return res.status(200).json({ success: true, message: "Application accepted and funds secured in escrow." });
-
-    } catch (error) {
-        if (session?.inTransaction()) {
-            try {
-                await session.abortTransaction();
-            } catch (abortError) {
-                console.error("[Assignment rollback failed]", abortError);
-            }
-        }
-
-        console.error("[Job Assignment Failed]", {
-            stage,
-            name: error.name,
-            message: error.message,
-            stack: error.stack,
-            clientId: req.user?.id
+        return res.status(200).json({
+            success: true,
+            message: "Application accepted and funds secured in escrow."
         });
 
-        const message = error.message || "Internal server error during job assignment.";
-        const clientError = /Insufficient funds|no longer available|not found|validation/i.test(message);
+    } catch (error) {
+        const message = error.message ||
+            "Internal server error during job assignment.";
 
-        return res.status(clientError ? 400 : 500).json({
+        // A commit result can remain uncertain even after the
+        // driver's commit retry attempts. Do not tell the client
+        // that the payment definitely failed.
+        const unknownCommitResult =
+            typeof error.hasErrorLabel === "function" &&
+            error.hasErrorLabel("UnknownTransactionCommitResult");
+
+        const transientTransactionError =
+            typeof error.hasErrorLabel === "function" &&
+            error.hasErrorLabel("TransientTransactionError");
+
+        if (unknownCommitResult) {
+            console.error("[Escrow commit outcome uncertain]", {
+                stage,
+                message
+            });
+
+            try {
+                const reconciliation = await reconcileApplicationAcceptance({
+                    applicationId: req.params.applicationId,
+                    clientId: req.user.id
+                });
+
+                if (reconciliation.status === "confirmed") {
+                    console.log("[Escrow payment confirmed through reconciliation]", {
+                        applicationId: reconciliation.applicationId,
+                        escrowReference: reconciliation.escrowReference
+                    });
+
+                    return res.status(200).json({
+                        success: true,
+                        message: "Application accepted and payment secured in escrow.",
+                        data: {
+                            applicationId: reconciliation.applicationId,
+                            jobId: reconciliation.jobId,
+                            escrowReference: reconciliation.escrowReference,
+                            amount: reconciliation.amount
+                        }
+                    });
+                }
+            } catch (reconciliationError) {
+                console.error("[Payment reconciliation failed]", {
+                    message: reconciliationError.message
+                });
+            }
+
+            return res.status(503).json({
+                success: false,
+                paymentStatus: "unknown",
+                message: "We could not confirm the payment outcome. Do not retry the acceptance yet. Please check the job and wallet status."
+            });
+        }
+
+        if (transientTransactionError) {
+            console.error("[Transaction retry limit reached]", {
+                stage,
+                message
+            });
+
+            return res.status(503).json({
+                success: false,
+                message: "The transaction could not be completed. Please check the job and wallet status before trying again."
+            });
+        }
+
+        const statusCode = error.statusCode || 500;
+
+        // Expected business errors are not server failures.
+        if (statusCode >= 500) {
+            console.error("[Job Assignment Failed]", {
+                stage,
+                name: error.name,
+                message,
+                clientId: req.user?.id
+            });
+        }
+
+        return res.status(statusCode).json({
             success: false,
             message
         });
+
     } finally {
         if (session) {
             await session.endSession();
         }
     }
 };
+
 
 exports.rejectApplication = async (req, res) => {
     try {
@@ -263,6 +443,82 @@ exports.rejectApplication = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Internal server error while rejecting the application."
+        });
+    }
+};
+exports.getApplicationPaymentStatus = async (req, res) => {
+    try {
+        const { applicationId } = req.params;
+        const clientId = req.user.id;
+
+        // 1. Validate the application ID.
+        if (!mongoose.Types.ObjectId.isValid(applicationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid application ID."
+            });
+        }
+
+        // 2. Confirm that the application exists.
+        const application = await Application.findById(applicationId)
+            .select("job");
+
+        if (!application) {
+            return res.status(404).json({
+                success: false,
+                message: "Application not found."
+            });
+        }
+
+        // 3. Confirm that this customer owns the job.
+        const job = await Job.findOne({
+            _id: application.job,
+            customer: clientId
+        }).select("_id");
+
+        if (!job) {
+            return res.status(403).json({
+                success: false,
+                message: "You do not have permission to view this payment status."
+            });
+        }
+
+        // 4. Check the actual payment records.
+        const reconciliation = await reconcileApplicationAcceptance({
+            applicationId,
+            clientId
+        });
+
+        // 5. Return the verified payment status.
+        if (reconciliation.status === "confirmed") {
+            return res.status(200).json({
+                success: true,
+                paymentStatus: "confirmed",
+                message: "Payment is confirmed and recorded in escrow.",
+                data: {
+                    applicationId: reconciliation.applicationId,
+                    jobId: reconciliation.jobId,
+                    escrowReference: reconciliation.escrowReference,
+                    amount: reconciliation.amount
+                }
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            paymentStatus: "unknown",
+            message: "We could not currently verify the payment records. Please try checking again later."
+        });
+
+    } catch (error) {
+        console.error("[Application Payment Status Error]", {
+            applicationId: req.params?.applicationId,
+            message: error.message
+        });
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to retrieve payment status at this time."
         });
     }
 };

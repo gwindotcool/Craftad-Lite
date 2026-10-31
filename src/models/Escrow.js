@@ -65,5 +65,10 @@ const escrowSchema = new mongoose.Schema(
         timestamps: true
     }
 );
+escrowSchema.index(
+    { job: 1 },
+    { unique: true }
+);
+
 
 module.exports = mongoose.models.Escrow || mongoose.model("Escrow", escrowSchema);
