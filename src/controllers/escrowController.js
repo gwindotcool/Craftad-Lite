@@ -242,107 +242,208 @@ exports.resolveDispute = async (req, res) => {
 };
 
 exports.fundEscrow = async (req, res) => {
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    let session;
 
     try {
+        // 1. Get the authenticated customer and requested job.
         const clientId = req.user._id || req.user.id || req.user.userId;
-        const jobId = req.params.jobId;
+        const { jobId } = req.params;
 
-        // 1. Find the Job
-        const job = await Job.findById(jobId).session(session);
-        if (!job) {
-            throw new Error("Job not found");
+        if (!mongoose.isValidObjectId(clientId) || !mongoose.isValidObjectId(jobId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid customer or job ID"
+            });
         }
 
-        if (job.customer.toString() !== clientId.toString()) {
-            throw new Error("Unauthorized: Only the job owner can fund escrow");
-        }
+        const clientObjectId = new mongoose.Types.ObjectId(clientId);
 
-        if (job.status !== "open" && job.status !== "assigned") {
-            throw new Error(`Cannot fund escrow for a job with status: ${job.status}`);
-        }
+        // 2. Start a session. withTransaction manages transaction retries.
+        session = await mongoose.startSession();
 
-        // 2. Find the accepted application to get the agreed price and artisan ID
-        const application = await Application.findOne({ job: jobId, status: "accepted" }).session(session);
-        if (!application) {
-            throw new Error("No accepted application found for this job");
-        }
+        let fundedEscrow;
 
-        const amount = application.proposedPrice || job.budget;
-        if (!amount || amount <= 0) {
-            throw new Error("Invalid job funding amount");
-        }
+        await session.withTransaction(async () => {
+            // 3. Find the job inside this transaction.
+            const job = await Job.findById(jobId).session(session);
 
-        // 3. Check Customer Wallet Balance (Explicitly cast clientId to ObjectId)
-        const customerWallet = await Wallet.findOne({ user: new mongoose.Types.ObjectId(clientId) }).session(session);
-        if (!customerWallet || customerWallet.balance < amount) {
-            throw new Error("Insufficient wallet balance to fund escrow");
-        }
+            if (!job) {
+                const error = new Error("Job not found");
+                error.statusCode = 404;
+                throw error;
+            }
 
-        // 4. Check if Escrow already exists for this job
-        const existingEscrow = await Escrow.findOne({ job: jobId }).session(session);
-        if (existingEscrow) {
-            throw new Error("Escrow has already been funded for this job");
-        }
+            if (job.customer.toString() !== clientObjectId.toString()) {
+                const error = new Error("Only the job owner can fund escrow");
+                error.statusCode = 403;
+                throw error;
+            }
 
-        // 5. Deduct from Customer Wallet
-        customerWallet.balance -= amount;
-        await customerWallet.save({ session });
+            if (!["open", "assigned"].includes(job.status)) {
+                const error = new Error(
+                    `Cannot fund escrow for a job with status: ${job.status}`
+                );
+                error.statusCode = 409;
+                throw error;
+            }
 
-        // 6. Create Escrow Record
-        const escrowRef = `ESC-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
-        const escrow = await Escrow.create([{
-            job: jobId,
-            client: clientId,
-            artisan: application.artisan,
-            amount: amount,
-            reference: escrowRef,
-            escrowStatus: "HELD"
-        }], { session });
+            // 4. Find the accepted application.
+            const application = await Application.findOne({
+                job: jobId,
+                status: "accepted"
+            }).session(session);
 
-        // 7. Update Platform Escrow Balance (if you track it)
-        await PlatformWallet.findOneAndUpdate(
-            { key: "main" },
-            { $inc: { escrowBalance: amount } },
-            { upsert: true, new: true, session }
-        );
+            if (!application) {
+                const error = new Error("No accepted application found for this job");
+                error.statusCode = 409;
+                throw error;
+            }
 
-        // 8. Create Transaction Ledger
-        const ref = `ESC-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
-        await Transaction.create([{
-            user: clientId,
-            job: jobId,
-            amount: amount,
-            type: "escrow_funded",
-            status: "successful",
-            reference: ref,
-            description: `Escrow funded for job: ${job.title}`
-        }], { session });
+            // 5. Determine and validate the agreed funding amount.
+            const amount = application.proposedPrice || job.budget;
 
-        // 9. Update Job Status to Assigned / In Progress
-        job.status = "assigned";
-        await job.save({ session });
+            if (!Number.isFinite(amount) || amount <= 0) {
+                const error = new Error("Invalid job funding amount");
+                error.statusCode = 400;
+                throw error;
+            }
 
-        await session.commitTransaction();
+            // 6. Check whether this job already has an escrow.
+            const existingEscrow = await Escrow.findOne({
+                job: jobId
+            }).session(session);
 
+            if (existingEscrow) {
+                const error = new Error("Escrow has already been funded for this job");
+                error.statusCode = 409;
+                throw error;
+            }
+
+            // 7. Atomically debit the customer wallet.
+            // MongoDB only subtracts the amount if the balance is sufficient.
+            const customerWallet = await Wallet.findOneAndUpdate(
+                {
+                    user: clientObjectId,
+                    balance: { $gte: amount }
+                },
+                {
+                    $inc: { balance: -amount }
+                },
+                {
+                    new: true,
+                    session,
+                    runValidators: true
+                }
+            );
+
+            if (!customerWallet) {
+                const walletExists = await Wallet.exists({
+                    user: clientObjectId
+                }).session(session);
+
+                if (!walletExists) {
+                    const error = new Error("Customer wallet not found");
+                    error.statusCode = 404;
+                    throw error;
+                }
+
+                const error = new Error("Insufficient wallet balance to fund escrow");
+                error.statusCode = 409;
+                throw error;
+            }
+
+            // 8. Create the escrow record.
+            const escrowReference = `ESC-${crypto.randomBytes(6)
+                .toString("hex")
+                .toUpperCase()}`;
+
+            const [escrow] = await Escrow.create(
+                [{
+                    job: jobId,
+                    client: clientObjectId,
+                    artisan: application.artisan,
+                    amount,
+                    reference: escrowReference,
+                    paymentStatus: "paid",
+                    escrowStatus: "HELD"
+                }],
+                { session }
+            );
+
+            // 9. Move the amount into the platform's held escrow balance.
+            await PlatformWallet.findOneAndUpdate(
+                { key: "main" },
+                {
+                    $inc: { escrowBalance: amount },
+                    $setOnInsert: { key: "main" }
+                },
+                {
+                    upsert: true,
+                    new: true,
+                    session
+                }
+            );
+
+            // 10. Record the funding in the transaction ledger.
+            const transactionReference = `ESC-${crypto.randomBytes(6)
+                .toString("hex")
+                .toUpperCase()}`;
+
+            await Transaction.create(
+                [{
+                    user: clientObjectId,
+                    job: job._id,
+                    amount,
+                    type: "escrow_funded",
+                    status: "successful",
+                    reference: transactionReference,
+                    description: `Escrow funded for job: ${job.title}`
+                }],
+                { session }
+            );
+
+            // 11. Update the job status.
+            job.status = "assigned";
+            await job.save({ session });
+
+            fundedEscrow = escrow;
+        });
+
+        // The transaction has committed successfully before we respond.
         return res.status(200).json({
             success: true,
             message: "Escrow funded successfully",
-            escrow: escrow[0]
+            escrow: fundedEscrow
         });
 
     } catch (error) {
-        if (session.inTransaction()) await session.abortTransaction();
-        console.error("Error funding escrow:", error.message);
+        if (error.statusCode && error.statusCode < 500) {
+            console.warn("Funding request rejected:", error.message);
+        } else {
+            console.error("Unexpected escrow funding error:", error);
+        }
 
-        const statusCode = error.message.includes("Insufficient") || error.message.includes("Unauthorized") || error.message.includes("not found") ? 400 : 500;
+        // A duplicate-key error can occur if concurrent requests
+        // attempt to create an escrow for the same job.
+        if (error.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: "Escrow has already been funded for this job"
+            });
+        }
+
+        const statusCode = error.statusCode || 500;
 
         return res.status(statusCode).json({
             success: false,
-            message: error.message
+            message: statusCode === 500
+                ? "Internal server error while funding escrow"
+                : error.message
         });
+
     } finally {
-        session.endSession();
+        if (session) {
+            await session.endSession();
+        }
     }
 };
