@@ -1,7 +1,7 @@
 const http = require('http');
 const { Server } = require('socket.io'); // Socket.IO Server
 require('dotenv').config();
-
+const mongoose = require("mongoose");
 const connectDB = require('./src/config/database');
 const app = require('./app');
 const socketAuth = require('./src/middleware/socketAuth');
@@ -27,12 +27,16 @@ io.on('connection', (socket) => {
 
 connectDB()
     .then(() => {
+        console.log("Connected database:", mongoose.connection.name);
+        console.log("Escrow collection:", mongoose.model("Escrow").collection.name);
+
         const PORT = process.env.PORT || 5000;
         const ENV = process.env.NODE_ENV || 'development';
 
         server.listen(PORT, () => {
             console.log(`🚀 Server running in ${ENV} mode on port ${PORT}`);
         });
+
     })
     .catch((error) => {
         console.log('❌ Failed to start server:', error.message);
