@@ -31,12 +31,12 @@ const jobSchema = new mongoose.Schema({
     budget: {
         type: Number,
         required: true,
-        min: 0,
+        min: 5000,
     },
     agreedPrice: {
         type: Number,
-        min: 0,
-        default: 0,
+        min: 5000,
+        default: 5000,
     },
     location: {
         type: String,

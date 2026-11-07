@@ -20,12 +20,12 @@ const escrowSchema = new mongoose.Schema(
         amount: {
             type: Number,
             required: true,
-            min: 0
+            min: 5000
         },
         platformFee: {
             type: Number,
             required: true,
-            default: 0
+            default: 250
         },
         reference: {
             type: String,

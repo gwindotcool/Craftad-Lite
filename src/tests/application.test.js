@@ -488,7 +488,8 @@ describe("Application acceptance and escrow integration", () => {
             });
 
             expect(result).toEqual({
-                status: "unresolved"
+                status: "unresolved",
+                reason: "Application not found."
             });
         });
     });
