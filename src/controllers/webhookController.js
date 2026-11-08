@@ -4,14 +4,14 @@ const Wallet = require("../models/Wallet");
 const Transaction = require("../models/Transaction");
 
 exports.paystackWebhook = async (req, res) => {
-    // 1. Acknowledge receipt immediately so Paystack doesn't retry
-    res.status(200).send("OK");
-
     try {
         const secret = process.env.PAYSTACK_SECRET_KEY;
-        if (!secret) throw new Error("PAYSTACK_SECRET_KEY is missing");
+        if (!secret) {
+            console.error("🚨 PAYSTACK_SECRET_KEY is missing");
+            return res.status(500).send("Server configuration error");
+        }
 
-        // 2. Hash the RAW BUFFER
+        // 1. Validate Signature FIRST using the raw buffer (req.body must be a Buffer)
         const hash = crypto
             .createHmac("sha512", secret)
             .update(req.body)
@@ -19,10 +19,13 @@ exports.paystackWebhook = async (req, res) => {
 
         if (hash !== req.headers["x-paystack-signature"]) {
             console.error("🚨 Hack attempt: Invalid Paystack signature");
-            return;
+            return res.status(400).send("Invalid signature");
         }
 
-        // 3. Parse the buffer into JSON
+        // 2. Acknowledge receipt immediately now that signature is verified
+        res.status(200).send("OK");
+
+        // 3. Parse the buffer into JSON safely
         const event = JSON.parse(req.body.toString());
 
         // ==========================================
@@ -37,6 +40,7 @@ exports.paystackWebhook = async (req, res) => {
                 console.error("Webhook Error: No userId found in Paystack metadata");
                 return;
             }
+
             const session = await mongoose.startSession();
             session.startTransaction();
 
@@ -86,11 +90,27 @@ exports.paystackWebhook = async (req, res) => {
         else if (event.event === "transfer.success") {
             const { reference } = event.data;
 
-            await Transaction.findOneAndUpdate(
-                { reference: reference },
-                { $set: { status: "successful" } }
-            );
-            console.log(`✅ Transfer ${reference} confirmed successful by NIBSS.`);
+            const session = await mongoose.startSession();
+            session.startTransaction();
+
+            try {
+                const tx = await Transaction.findOne({ reference }).session(session);
+                if (!tx || tx.status === "successful") {
+                    await session.abortTransaction();
+                    return;
+                }
+
+                tx.status = "successful";
+                await tx.save({ session });
+
+                await session.commitTransaction();
+                console.log(`✅ Transfer ${reference} confirmed successful by NIBSS.`);
+            } catch (dbError) {
+                if (session.inTransaction()) await session.abortTransaction();
+                console.error("Database Error during transfer.success:", dbError.message);
+            } finally {
+                await session.endSession();
+            }
         }
 
             // ==========================================
@@ -103,7 +123,6 @@ exports.paystackWebhook = async (req, res) => {
             session.startTransaction();
 
             try {
-                // 1. Find the pending transaction
                 const tx = await Transaction.findOne({ reference }).session(session);
 
                 if (!tx) {
@@ -112,21 +131,17 @@ exports.paystackWebhook = async (req, res) => {
                     return;
                 }
 
-                // 2. Idempotency Check: Prevent double refunds
                 if (tx.status === "failed" || tx.status === "reversed") {
-                    console.log(`⚠️ Transfer ${reference} already marked failed. Skipping refund to prevent duplicate.`);
                     await session.abortTransaction();
                     return;
                 }
 
-                // 3. Mark transaction as failed
                 tx.status = "failed";
                 await tx.save({ session });
 
-                // 4. Refund the wallet atomically
                 await Wallet.findOneAndUpdate(
                     { user: tx.user },
-                    { $inc: { balance: tx.amount } }, // Refund the exact NGN amount deducted initially
+                    { $inc: { balance: tx.amount } },
                     { session }
                 );
 
