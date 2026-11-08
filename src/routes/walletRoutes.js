@@ -11,8 +11,8 @@ router.get("/me", protect, walletController.getMyWallet);
 router.post("/deposit", protect, walletController.fundWallet);
 
 // Artisans must be logged in to verify accounts (Added the missing slash)
-router.get("/banks/resolve", protect, authorizeRoles("artisan"), walletController.resolveBank);
-router.post("/banks", protect, authorizeRoles("artisan"), walletController.addWithdrawalBank);
-router.post("/withdrawals", protect, authorizeRoles("artisan"), walletController.requestWithdrawal);
+router.get("/banks/resolve", protect, authorizeRoles("artisan", "customer"), walletController.resolveBank);
+router.post("/banks", protect, authorizeRoles("artisan", "customer"), walletController.addWithdrawalBank);
+router.post("/withdrawals", protect, authorizeRoles("artisan", "customer"), walletController.requestWithdrawal);
 
 module.exports = router;
