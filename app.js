@@ -25,6 +25,7 @@ const adminTransactionRoutes = require("./src/routes/adminTransactionRoutes");
 const escrowRoutes = require("./src/routes/escrowRoutes");
 const swaggerUi = require("swagger-ui-express");
 const swaggerSpec = require("./src/config/swagger");
+const adminDashboardRoutes = require("./src/routes/adminDashboardRoutes");
 
 // 1. WEBHOOKS (Must be before express.json() and before rate limiters)
 app.use("/api/webhook", webhookRoute);
@@ -101,6 +102,7 @@ app.use("/api/chat", chatRoutes);
 app.use("/api/escrow", escrowRoutes);
 app.use("/api/admin/transactions", adminTransactionRoutes);
 app.use("/api/admin/escrows", adminEscrowRoutes);
+app.use("/api/admin", adminDashboardRoutes);
 
 app.get("/api/health", (req, res) => {
     res.status(200).json({ success: true, message: "Craftad API is running securely" });
