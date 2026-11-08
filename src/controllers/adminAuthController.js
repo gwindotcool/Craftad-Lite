@@ -18,7 +18,10 @@ const loginAdmin = async (req, res) => {
             });
         }
 
-        const admin = await Admin.findOne({ email }).select("+password");
+        // Normalize email input to prevent case-sensitivity or whitespace mismatches
+        const sanitizedEmail = email.trim().toLowerCase();
+
+        const admin = await Admin.findOne({ email: sanitizedEmail }).select("+password");
         if (!admin || !(await admin.comparePassword(password))) {
             return res.status(401).json({
                 success: false,
@@ -55,11 +58,28 @@ const loginAdmin = async (req, res) => {
 
 // @desc    Register a new admin (Super Admin only)
 // @route   POST /api/admin/auth/register
+// @desc    Register a new admin (Public if 0 admins exist, otherwise Super Admin only)
+// @route   POST /api/admin/auth/register
 const registerAdmin = async (req, res) => {
     try {
         const { name, email, password, role } = req.body;
 
-        const adminExists = await Admin.findOne({ email });
+        // Check how many admins currently exist in the database
+        const adminCount = await Admin.countDocuments();
+
+        // If admins already exist, ensure the requester is authenticated as a super_admin
+        if (adminCount > 0) {
+            // (Assumes protectAdmin middleware populated req.admin)
+            if (!req.admin || req.admin.role !== "super_admin") {
+                return res.status(403).json({
+                    success: false,
+                    message: "Access denied: Only existing super admins can register new admin accounts"
+                });
+            }
+        }
+
+        const sanitizedEmail = email.trim().toLowerCase();
+        const adminExists = await Admin.findOne({ email: sanitizedEmail });
         if (adminExists) {
             return res.status(400).json({
                 success: false,
@@ -69,14 +89,14 @@ const registerAdmin = async (req, res) => {
 
         const admin = await Admin.create({
             name,
-            email,
+            email: sanitizedEmail,
             password,
-            role: role || "super_admin"
+            role: adminCount === 0 ? "super_admin" : (role || "admin")
         });
 
         res.status(201).json({
             success: true,
-            message: "Admin created successfully",
+            message: "First super admin created successfully",
             admin: {
                 id: admin._id,
                 name: admin.name,
