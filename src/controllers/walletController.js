@@ -2,49 +2,85 @@ const mongoose = require("mongoose");
 const Wallet = require("../models/Wallet");
 const Transaction = require("../models/Transaction"); // You MUST track this
 
-exports.fundWallet = async (req, res) => {
-    const session = await mongoose.startSession();
-    const userId = req.user._id || req.user.id || req.user.userId;
 
-    session.startTransaction();
+exports.fundWallet = async (req, res) => {
+    const userId = req.user._id || req.user.id || req.user.userId;
+    const { amount, reference } = req.body;
+    const fundAmount = Number(amount);
+
+    if (!fundAmount || fundAmount <= 0) {
+        return res.status(400).json({
+            success: false,
+            message: "Amount must be greater than 0"
+        });
+    }
+
+    const txReference = reference || `FUND-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
     try {
-        const { amount } = req.body;
-        const fundAmount = Number(amount);
-
-        if (!fundAmount || fundAmount <= 0) {
-            await session.abortTransaction();
+        // Idempotency check: Ensure this Paystack reference hasn't already been credited
+        const existingTx = await Transaction.findOne({ reference: txReference });
+        if (existingTx) {
             return res.status(400).json({
                 success: false,
-                message: "Amount must be greater than 0"
+                message: "This transaction reference has already been processed."
             });
         }
 
-        // 1. Find and update the wallet atomically to prevent race conditions
-        let wallet = await Wallet.findOneAndUpdate(
-            { user: userId },
-            {
-                $setOnInsert: { user: userId, currency: "NGN" },
-                $inc: { balance: fundAmount }
-            },
-            { new: true, upsert: true, session } // upsert creates it if it doesn't exist
-        );
+        // Try using a session if supported (Atlas/Replica Set), otherwise fall back safely
+        let session = null;
+        try {
+            session = await mongoose.startSession();
+            session.startTransaction();
+        } catch (e) {
+            console.warn("MongoDB sessions not supported on this instance. Proceeding without transaction block.");
+        }
 
-        // 2. Create the immutable ledger record
-        await Transaction.create(
-            [{
-                user:userId,
+        let wallet;
+        if (session) {
+            wallet = await Wallet.findOneAndUpdate(
+                { user: userId },
+                {
+                    $setOnInsert: { user: userId, currency: "NGN" },
+                    $inc: { balance: fundAmount }
+                },
+                { new: true, upsert: true, session }
+            );
+
+            await Transaction.create(
+                [{
+                    user: userId,
+                    type: "wallet_fund",
+                    amount: fundAmount,
+                    reference: txReference,
+                    status: "successful",
+                    description: "Wallet top-up via Paystack"
+                }],
+                { session }
+            );
+
+            await session.commitTransaction();
+            session.endSession();
+        } else {
+            // Fallback for standalone DB instances
+            wallet = await Wallet.findOneAndUpdate(
+                { user: userId },
+                {
+                    $setOnInsert: { user: userId, currency: "NGN" },
+                    $inc: { balance: fundAmount }
+                },
+                { new: true, upsert: true }
+            );
+
+            await Transaction.create({
+                user: userId,
                 type: "wallet_fund",
                 amount: fundAmount,
-                reference: `FUND-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                reference: txReference,
                 status: "successful",
-                description: "Wallet top-up",
-                // No job ID here because this is just a general funding event
-            }],
-            { session }
-        );
-
-        await session.commitTransaction();
+                description: "Wallet top-up via Paystack"
+            });
+        }
 
         return res.status(200).json({
             success: true,
@@ -53,17 +89,14 @@ exports.fundWallet = async (req, res) => {
         });
 
     } catch (error) {
-        if (session.inTransaction()) {
-            await session.abortTransaction();
-        }
+        console.error("Fund wallet error:", error);
         return res.status(500).json({
             success: false,
-            message: error.message
+            message: error.message || "Internal server error during funding"
         });
-    } finally {
-        await session.endSession();
     }
 };
+
 exports.getMyWallet = async (req, res) => {
 
     const userId = req.user._id || req.user.id || req.user.userId;

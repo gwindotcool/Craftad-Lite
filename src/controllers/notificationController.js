@@ -4,10 +4,10 @@ const Notification = require("../models/Notification");
 // Supports query params: page, limit, unreadOnly
 exports.getMyNotifications = async (req, res) => {
     try {
-        const userId = req.user.id; // FIXED: Standardized auth reference
+        const userId = req.user.id;
         const page = parseInt(req.query.page, 10) || 1;
         const limit = parseInt(req.query.limit, 10) || 10;
-        const skip = (page - 1) * limit; // FIXED: Math syntax error corrected
+        const skip = (page - 1) * limit;
 
         const filter = { user: userId };
         if (req.query.unreadOnly === "true") {
@@ -22,7 +22,7 @@ exports.getMyNotifications = async (req, res) => {
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
-                .lean(), // FIXED: Added .lean() for read-only performance
+                .lean(),
             Notification.countDocuments(filter),
             Notification.countDocuments({ user: userId, isRead: false })
         ]);
@@ -42,7 +42,7 @@ exports.getMyNotifications = async (req, res) => {
         console.error(`[Fetch Notifications Error - User ${req.user?.id}]:`, error);
         return res.status(500).json({
             success: false,
-            message: "Internal server error while fetching notifications." // FIXED: Masked raw database error
+            message: "Internal server error while fetching notifications."
         });
     }
 };
@@ -52,7 +52,7 @@ exports.markAllAsRead = async (req, res) => {
     try {
         const result = await Notification.updateMany(
             {
-                user: req.user.id, // FIXED: Standardized auth reference
+                user: req.user.id,
                 isRead: false
             },
             {
@@ -69,7 +69,7 @@ exports.markAllAsRead = async (req, res) => {
         console.error(`[Mark All Read Error - User ${req.user?.id}]:`, error);
         return res.status(500).json({
             success: false,
-            message: "Internal server error while updating notifications." // FIXED: Masked raw database error
+            message: "Internal server error while updating notifications."
         });
     }
 };
@@ -80,7 +80,7 @@ exports.markAsRead = async (req, res) => {
         const notification = await Notification.findOneAndUpdate(
             {
                 _id: req.params.notificationId,
-                user: req.user.id // FIXED: Standardized auth reference
+                user: req.user.id
             },
             {
                 $set: { isRead: true }
@@ -104,7 +104,7 @@ exports.markAsRead = async (req, res) => {
         console.error(`[Mark Read Error - Notification ${req.params?.notificationId}]:`, error);
         return res.status(500).json({
             success: false,
-            message: "Internal server error while updating the notification." // FIXED: Masked raw database error
+            message: "Internal server error while updating the notification."
         });
     }
 };
