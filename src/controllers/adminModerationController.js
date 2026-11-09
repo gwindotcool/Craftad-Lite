@@ -1,4 +1,6 @@
 const User = require("../models/User");
+const Escrow = require("../models/Escrow"); // Adjust model name if your escrow ledger is structured differently
+const Transaction = require("../models/Transaction");
 
 // @desc    Get all platform users (customers and artisans) with optional filters
 // @route   GET /api/admin/users
@@ -13,8 +15,8 @@ const getAllUsers = async (req, res) => {
 
         if (search) {
             query.$or = [
-                { email: { $regex: search,$options: "i" } },
-                { fullName: { $regex: search,$options: "i" } }
+                { email: { $regex: search, $options: "i" } },
+                { fullName: { $regex: search, $options: "i" } }
             ];
         }
 
@@ -76,6 +78,7 @@ const updateUserStatus = async (req, res) => {
         });
     }
 };
+
 // @desc    Verify or unverify an artisan account
 // @route   PATCH /api/admin/users/:userId/verify
 const verifyArtisan = async (req, res) => {
@@ -133,5 +136,36 @@ const verifyArtisan = async (req, res) => {
     }
 };
 
-module.exports = { getAllUsers, updateUserStatus, verifyArtisan };
+// @desc    Get platform analytics and summary metrics
+// @route   GET /api/admin/stats
+const getAdminStats = async (req, res) => {
+    try {
+        const [totalUsers, activeEscrows, volumeResult] = await Promise.all([
+            User.countDocuments(),
+            Escrow.countDocuments({ status: { $in: ["funded", "active", "held", "pending"] } }).catch(() => 0),
+            Transaction.aggregate([
+                { $match: { status: "successful" } },
+                { $group: { _id: null, totalVolume: { $sum: "$amount" } } }
+            ])
+        ]);
 
+        const totalVolume = volumeResult.length > 0 ? volumeResult[0].totalVolume : 0;
+
+        return res.status(200).json({
+            success: true,
+            stats: {
+                totalUsers,
+                activeEscrows,
+                totalVolume
+            }
+        });
+    } catch (error) {
+        console.error(`[Admin Stats Error - User ${req.user?.id}]:`, error);
+        return res.status(500).json({
+            success: false,
+            message: "Internal server error while fetching admin statistics."
+        });
+    }
+};
+
+module.exports = { getAllUsers, updateUserStatus, verifyArtisan, getAdminStats };
