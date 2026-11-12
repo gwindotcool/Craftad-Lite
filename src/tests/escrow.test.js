@@ -532,7 +532,8 @@ describe("Escrow & Dispute Financial Engine", () => {
             );
         });
 
-        it("should allow an admin to refund the client", async () => {
+
+        it("should refund the client and record the refund transaction", async () => {
             const disputeRes = await authenticatedRequest(
                 "patch",
                 `/api/escrow/${disputeEscrowId}/dispute`,
@@ -557,19 +558,295 @@ describe("Escrow & Dispute Financial Engine", () => {
 
             expect(res.statusCode).toBe(200);
 
-            const clientWallet = await Wallet.findOne({
-                user: client._id
+            // 1. Read the updated financial records.
+            const [
+                clientWallet,
+                platformWallet,
+                escrowRecord,
+                refundTransaction
+            ] = await Promise.all([
+                Wallet.findOne({ user: client._id }),
+
+                PlatformWallet.findOne({ key: "main" }),
+
+                Escrow.findById(disputeEscrowId),
+
+                Transaction.findOne({
+                    job: disputeJob._id,
+                    type: "escrow_refund"
+                })
+            ]);
+
+            // 2. Verify the client's refund.
+            expect(clientWallet.balance).toBe(INITIAL_BALANCE);
+
+            // 3. Verify the platform's escrow balance.
+            expect(platformWallet.escrowBalance).toBe(0);
+
+            // 4. A refund must not generate platform revenue.
+            expect(platformWallet.totalFees).toBe(0);
+
+            // 5. Verify the escrow lifecycle.
+            expect(escrowRecord.escrowStatus).toBe("REFUNDED");
+            expect(escrowRecord.platformFee).toBe(0);
+            expect(escrowRecord.resolvedBy.toString()).toBe(admin._id.toString());
+
+            // 6. Verify the financial ledger.
+            expect(refundTransaction).not.toBeNull();
+            expect(refundTransaction.user.toString()).toBe(client._id.toString());
+            expect(refundTransaction.job.toString()).toBe(disputeJob._id.toString());
+            expect(refundTransaction.amount).toBe(DISPUTE_AMOUNT);
+            expect(refundTransaction.type).toBe("escrow_refund");
+            expect(refundTransaction.status).toBe("successful");
+            expect(refundTransaction.reference).toBeTruthy();
+
+            // 7. There must be exactly one refund record for this job.
+            const refundCount = await Transaction.countDocuments({
+                job: disputeJob._id,
+                type: "escrow_refund"
             });
 
-            const platformWallet = await PlatformWallet.findOne({
-                key: "main"
+            expect(refundCount).toBe(1);
+        });
+        it("should force-release disputed funds to the artisan and record both transactions", async () => {
+            // 1. Client raises a dispute
+            const disputeRes = await authenticatedRequest(
+                "patch",
+                `/api/escrow/${disputeEscrowId}/dispute`,
+                clientToken
+            ).send({
+                reason: "Artisan completed the job, but there is a disagreement."
             });
 
-            const escrowRecord = await Escrow.findById(disputeEscrowId);
+            expect(disputeRes.statusCode).toBe(200);
+
+            // 2. Create the artisan's wallet
+            await Wallet.create({
+                user: artisan._id,
+                balance: 0,
+                currency: "NGN"
+            });
+
+            // 3. Admin forces the release
+            const res = await authenticatedRequest(
+                "patch",
+                `/api/escrow/${disputeEscrowId}/resolve`,
+                adminToken
+            ).send({
+                resolution: "FORCED_RELEASED"
+            });
+
+            if (res.statusCode !== 200) {
+                console.error("Forced Release Error:", res.body);
+            }
+
+            expect(res.statusCode).toBe(200);
+
+            // 4. Calculate the expected fee and artisan payout
+            const expectedFee = DISPUTE_AMOUNT * PLATFORM_FEE_RATE;
+            const expectedPayout = DISPUTE_AMOUNT - expectedFee;
+
+            // 5. Fetch the updated financial records
+            const [
+                artisanWallet,
+                platformWallet,
+                escrowRecord,
+                payoutTransaction,
+                feeTransaction
+            ] = await Promise.all([
+                Wallet.findOne({ user: artisan._id }),
+                PlatformWallet.findOne({ key: "main" }),
+                Escrow.findById(disputeEscrowId),
+                Transaction.findOne({
+                    job: disputeJob._id,
+                    type: "job_payment_release"
+                }),
+                Transaction.findOne({
+                    job: disputeJob._id,
+                    type: "platform_fee"
+                })
+            ]);
+
+            // 6. Verify the money movement
+            expect(artisanWallet.balance).toBe(expectedPayout);
+            expect(platformWallet.escrowBalance).toBe(0);
+            expect(platformWallet.totalFees).toBe(expectedFee);
+
+            // 7. Verify the escrow resolution
+            expect(escrowRecord.escrowStatus).toBe("FORCED_RELEASED");
+            expect(escrowRecord.platformFee).toBe(expectedFee);
+            expect(escrowRecord.resolvedBy.toString()).toBe(admin._id.toString());
+
+            // 8. Verify the artisan payout transaction
+            expect(payoutTransaction).not.toBeNull();
+            expect(payoutTransaction.user.toString()).toBe(artisan._id.toString());
+            expect(payoutTransaction.amount).toBe(expectedPayout);
+            expect(payoutTransaction.type).toBe("job_payment_release");
+            expect(payoutTransaction.status).toBe("successful");
+
+            // 9. Verify the platform fee transaction
+            expect(feeTransaction).not.toBeNull();
+            expect(feeTransaction.amount).toBe(expectedFee);
+            expect(feeTransaction.type).toBe("platform_fee");
+            expect(feeTransaction.status).toBe("successful");
+
+            // 10. Ensure each transaction was recorded exactly once
+            const [payoutCount, feeCount, refundCount] = await Promise.all([
+                Transaction.countDocuments({
+                    job: disputeJob._id,
+                    type: "job_payment_release"
+                }),
+                Transaction.countDocuments({
+                    job: disputeJob._id,
+                    type: "platform_fee"
+                }),
+                Transaction.countDocuments({
+                    job: disputeJob._id,
+                    type: "escrow_refund"
+                })
+            ]);
+
+            expect(payoutCount).toBe(1);
+            expect(feeCount).toBe(1);
+            expect(refundCount).toBe(0);
+        });
+
+        it("should prevent duplicate refunds when two admin requests resolve the same dispute concurrently", async () => {
+            // 1. Client raises a dispute
+            const disputeRes = await authenticatedRequest(
+                "patch",
+                `/api/escrow/${disputeEscrowId}/dispute`,
+                clientToken
+            ).send({
+                reason: "Artisan never showed up."
+            });
+
+            expect(disputeRes.statusCode).toBe(200);
+
+            // 2. Submit two refund requests simultaneously
+            const requests = await Promise.all([
+                authenticatedRequest(
+                    "patch",
+                    `/api/escrow/${disputeEscrowId}/resolve`,
+                    adminToken
+                ).send({ resolution: "REFUNDED" }),
+
+                authenticatedRequest(
+                    "patch",
+                    `/api/escrow/${disputeEscrowId}/resolve`,
+                    adminToken
+                ).send({ resolution: "REFUNDED" })
+            ]);
+
+            // 3. Exactly one request must succeed
+            const successfulRequests = requests.filter(
+                (response) => response.statusCode === 200
+            );
+
+            expect(successfulRequests).toHaveLength(1);
+
+            // 4. Verify the final financial state
+            const [
+                clientWallet,
+                platformWallet,
+                escrowRecord,
+                refundCount
+            ] = await Promise.all([
+                Wallet.findOne({ user: client._id }),
+                PlatformWallet.findOne({ key: "main" }),
+                Escrow.findById(disputeEscrowId),
+                Transaction.countDocuments({
+                    job: disputeJob._id,
+                    type: "escrow_refund"
+                })
+            ]);
 
             expect(clientWallet.balance).toBe(INITIAL_BALANCE);
             expect(platformWallet.escrowBalance).toBe(0);
+            expect(platformWallet.totalFees).toBe(0);
+
             expect(escrowRecord.escrowStatus).toBe("REFUNDED");
+            expect(refundCount).toBe(1);
         });
+
+        it("should prevent escrow release and dispute creation from both succeeding concurrently", async () => {
+            // 1. Create the artisan wallet required by releaseEscrow
+            await Wallet.create({
+                user: artisan._id,
+                balance: 0,
+                currency: "NGN"
+            });
+
+            // 2. Race release against dispute creation
+            const [releaseRes, disputeRes] = await Promise.all([
+                authenticatedRequest(
+                    "patch",
+                    `/api/escrow/${disputeEscrowId}/release`,
+                    clientToken
+                ),
+
+                authenticatedRequest(
+                    "patch",
+                    `/api/escrow/${disputeEscrowId}/dispute`,
+                    clientToken
+                ).send({
+                    reason: "I want to dispute this payment."
+                })
+            ]);
+
+            // 3. Exactly one operation must succeed
+            const successfulRequests = [releaseRes, disputeRes].filter(
+                (response) => response.statusCode === 200
+            );
+
+            expect(successfulRequests).toHaveLength(1);
+
+            // 4. Read the final financial state
+            const [
+                artisanWallet,
+                platformWallet,
+                escrowRecord,
+                payoutCount,
+                refundCount
+            ] = await Promise.all([
+                Wallet.findOne({ user: artisan._id }),
+                PlatformWallet.findOne({ key: "main" }),
+                Escrow.findById(disputeEscrowId),
+                Transaction.countDocuments({
+                    job: disputeJob._id,
+                    type: "job_payment_release"
+                }),
+                Transaction.countDocuments({
+                    job: disputeJob._id,
+                    type: "escrow_refund"
+                })
+            ]);
+
+            // 5. Verify that only one final state was committed
+            if (releaseRes.statusCode === 200) {
+                expect(disputeRes.statusCode).not.toBe(200);
+
+                expect(escrowRecord.escrowStatus).toBe("RELEASED");
+                expect(artisanWallet.balance).toBe(
+                    DISPUTE_AMOUNT * (1 - PLATFORM_FEE_RATE)
+                );
+                expect(platformWallet.escrowBalance).toBe(0);
+                expect(platformWallet.totalFees).toBe(
+                    DISPUTE_AMOUNT * PLATFORM_FEE_RATE
+                );
+                expect(payoutCount).toBe(1);
+                expect(refundCount).toBe(0);
+            } else {
+                expect(disputeRes.statusCode).toBe(200);
+
+                expect(escrowRecord.escrowStatus).toBe("DISPUTED");
+                expect(artisanWallet.balance).toBe(0);
+                expect(platformWallet.escrowBalance).toBe(DISPUTE_AMOUNT);
+                expect(platformWallet.totalFees).toBe(0);
+                expect(payoutCount).toBe(0);
+                expect(refundCount).toBe(0);
+            }
+        });
+
     });
 });

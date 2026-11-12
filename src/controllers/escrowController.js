@@ -10,85 +10,148 @@ const crypto = require("crypto");
 
 exports.releaseEscrow = async (req, res) => {
     const session = await mongoose.startSession();
-    session.startTransaction();
 
     try {
-        const clientId = req.user._id || req.user.id || req.user.userId;
+        const clientId = req.user?._id || req.user?.id || req.user?.userId;
         const escrowId = req.params.id;
 
-        // 1. Find and atomically lock the escrow record
-        const escrow = await Escrow.findOne({ _id: escrowId, escrowStatus: "HELD" }).session(session);
-        if (!escrow) {
-            return res.status(404).json({
-                success: false,
-                message: "Escrow record not found or already released/refunded."
-            });
+        if (!clientId) {
+            const error = new Error("Unauthorized");
+            error.statusCode = 401;
+            throw error;
         }
 
-        // 2. Authorization
-        if (escrow.client.toString() !== clientId.toString()) {
-            await session.abortTransaction();
-            return res.status(403).json({
-                success: false,
-                message: "Unauthorized: Only the client can release these funds."
-            });
-        }
+        await session.withTransaction(async () => {
+            // 1. Find the escrow
+            const escrow = await Escrow.findById(escrowId).session(session);
 
-        // 3. Find the associated Job
-        const job = await Job.findById(escrow.job).session(session);
-        if (!job) {
-            throw new Error("Associated job not found");
-        }
+            if (!escrow) {
+                const error = new Error("Escrow record not found");
+                error.statusCode = 404;
+                throw error;
+            }
 
-        // 4. Calculate the 5% Platform Fee
-        const platformFee = escrow.amount * 0.05;
-        const artisanPayout = escrow.amount - platformFee;
+            // 2. Authorization
+            if (escrow.client.toString() !== clientId.toString()) {
+                const error = new Error(
+                    "Only the client can release these funds."
+                );
+                error.statusCode = 403;
+                throw error;
+            }
 
-        // Update Escrow State & record the fee taken
-        escrow.escrowStatus = "RELEASED";
-        escrow.platformFee = platformFee;
-        await escrow.save({ session });
+            // 3. Check escrow state
+            if (escrow.escrowStatus !== "HELD") {
+                const error = new Error(
+                    `Cannot release escrow. Current status is ${escrow.escrowStatus}, expected HELD.`
+                );
+                error.statusCode = 409;
+                throw error;
+            }
 
-        // 5. Credit the Artisan's Wallet (Payout minus fee)
-        const artisanWallet = await Wallet.findOneAndUpdate(
-            { user: escrow.artisan },
-            { $inc: { balance: artisanPayout } },
-            { new: true, session }
-        );
+            // 4. Find associated job
+            const job = await Job.findById(escrow.job).session(session);
 
-        if (!artisanWallet) {
-            throw new Error("Artisan wallet not found for payout");
-        }
+            if (!job) {
+                throw new Error("Associated job not found");
+            }
 
-        // 6. Double-Entry: Update Platform Treasury
-        await PlatformWallet.findOneAndUpdate(
-            { key: "main" },
-            {
-                $inc: {
-                    escrowBalance: -escrow.amount, // The full amount leaves the locked escrow bucket
-                    totalFees: platformFee         // The 5% cut drops into the revenue bucket
+            // 5. Calculate the 5% platform fee
+            const platformFee = Math.round(
+                escrow.amount * 0.05 * 100
+            ) / 100;
+
+            const artisanPayout = escrow.amount - platformFee;
+
+            // 6. Update escrow state
+            escrow.escrowStatus = "RELEASED";
+            escrow.platformFee = platformFee;
+
+            await escrow.save({ session });
+
+            // 7. Credit artisan wallet
+            const artisanWallet = await Wallet.findOneAndUpdate(
+                { user: escrow.artisan },
+                {
+                    $inc: {
+                        balance: artisanPayout
+                    }
+                },
+                {
+                    new: true,
+                    session
                 }
-            },
-            { session }
-        );
+            );
 
-        // 7. Create Payout Transaction Ledger for Artisan
-        const payoutRef = `PAY-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
-        await Transaction.create([{
-            user: escrow.artisan,
-            job: job._id,
-            amount: artisanPayout, // Only log the actual money they received
-            type: "job_payment_release",
-            status: "successful",
-            reference: payoutRef,
-            description: `Payout released (5% platform fee deducted)`
-        }], { session });
-        // 8. Update Job Status to Completed
-        job.status = "completed";
-        await job.save({ session });
+            if (!artisanWallet) {
+                throw new Error("Artisan wallet not found for payout");
+            }
 
-        // 9. Commit Transaction
-        await session.commitTransaction();
+            // 8. Update platform treasury
+            // The condition prevents the escrow balance from becoming negative.
+            const platformWallet = await PlatformWallet.findOneAndUpdate(
+                {
+                    key: "main",
+                    escrowBalance: { $gte: escrow.amount }
+                },
+                {
+                    $inc: {
+                        escrowBalance: -escrow.amount,
+                        totalFees: platformFee
+                    }
+                },
+                {
+                    new: true,
+                    session
+                }
+            );
+
+            if (!platformWallet) {
+                throw new Error(
+                    "Platform wallet not found or insufficient escrow balance"
+                );
+            }
+
+            // 9. Record artisan payout
+            const payoutRef = `PAY-${crypto.randomBytes(6)
+                .toString("hex")
+                .toUpperCase()}`;
+
+            // 10. Record platform fee
+            const feeRef = `FEE-${crypto.randomBytes(6)
+                .toString("hex")
+                .toUpperCase()}`;
+
+            await Transaction.create(
+                [
+                    {
+                        user: escrow.artisan,
+                        job: job._id,
+                        amount: artisanPayout,
+                        type: "job_payment_release",
+                        status: "successful",
+                        reference: payoutRef,
+                        description: "Artisan payout after 5% platform fee"
+                    },
+                    {
+                        job: job._id,
+                        amount: platformFee,
+                        type: "platform_fee",
+                        status: "successful",
+                        reference: feeRef,
+                        description: "5% platform fee from escrow release"
+                    }
+                ],
+                {
+                    session,
+                    ordered: true
+                }
+            );
+
+            // 11. Update job status
+            job.status = "completed";
+            await job.save({ session });
+        });
 
         return res.status(200).json({
             success: true,
@@ -96,16 +159,28 @@ exports.releaseEscrow = async (req, res) => {
         });
 
     } catch (error) {
-        if (session.inTransaction()) await session.abortTransaction();
-        console.error("Error releasing escrow:", error.message);
-        return res.status(500).json({
+        if (session.inTransaction()) {
+            await session.abortTransaction();
+        }
+
+        if (error.statusCode && error.statusCode < 500) {
+            console.warn("Escrow release rejected:", error.message);
+        } else {
+            console.error("Unexpected escrow release error:", error);
+        }
+
+        return res.status(error.statusCode || 500).json({
             success: false,
-            message: "Internal server error during escrow release"
+            message: error.statusCode
+                ? error.message
+                : "Internal server error during escrow release"
         });
+
     } finally {
         await session.endSession();
     }
 };
+
 exports.raiseDispute = async (req, res) => {
     const session = await mongoose.startSession();
     session.startTransaction();
@@ -163,81 +238,236 @@ exports.raiseDispute = async (req, res) => {
     }
 };
 
+
 exports.resolveDispute = async (req, res) => {
     const session = await mongoose.startSession();
-    session.startTransaction();
 
     try {
-        const adminId = req.admin._id;
+        const adminId = req.admin?._id;
         const escrowId = req.params.id;
         const { resolution } = req.body;
 
-        // 1. Strict Payload Validation: Accept ONLY these two exact strings
+        // 1. Validate the admin and request.
+        if (!adminId) {
+            const error = new Error("Unauthorized: Admin authentication required");
+            error.statusCode = 401;
+            throw error;
+        }
+
+        if (!mongoose.isValidObjectId(escrowId)) {
+            const error = new Error("Invalid escrow ID");
+            error.statusCode = 400;
+            throw error;
+        }
+
         const validResolutions = ["REFUNDED", "FORCED_RELEASED"];
+
         if (!validResolutions.includes(resolution)) {
-            throw new Error('Validation Error: resolution must be exactly "REFUNDED" or "FORCED_RELEASED"');
-        }
-
-        // 2. Find the escrow record
-        const escrow = await Escrow.findById(escrowId).session(session);
-        if (!escrow) {
-            throw new Error("Escrow record not found");
-        }
-
-        // 3. State Validation: You can ONLY resolve an escrow that is actively DISPUTED
-        if (escrow.escrowStatus !== "DISPUTED") {
-            throw new Error(`Cannot resolve escrow. Current status is ${escrow.escrowStatus}, expected DISPUTED.`);
-        }
-
-        // 4. Execute the Verdict & Move the Money!
-        escrow.escrowStatus = resolution;
-        escrow.resolvedBy = adminId;
-        escrow.disputeReason = escrow.disputeReason + ` [Resolved by Admin]`;
-
-        if (resolution === "REFUNDED") {
-            // Give money back to the client
-            await Wallet.findOneAndUpdate(
-                { user: escrow.client },
-                { $inc: { balance: escrow.amount } },
-                { session }
+            const error = new Error(
+                'Resolution must be exactly "REFUNDED" or "FORCED_RELEASED"'
             );
-        } else if (resolution === "FORCED_RELEASED") {
-            // Give money to the artisan (ignoring platform fee for now to keep it simple, or apply it here)
-            await Wallet.findOneAndUpdate(
-                { user: escrow.artisan },
-                { $inc: { balance: escrow.amount } },
-                { session }
-            );
+            error.statusCode = 400;
+            throw error;
         }
 
-        // Deduct from locked platform escrow either way, because the funds are no longer "HELD"
-        await PlatformWallet.findOneAndUpdate(
-            { key: "main" },
-            { $inc: { escrowBalance: -escrow.amount } },
-            { session }
-        );
+        let resolvedEscrow;
 
-        await escrow.save({ session });
-        await session.commitTransaction();
+        // 2. Execute all financial changes in one transaction.
+        await session.withTransaction(async () => {
 
+            // Find the escrow.
+            const escrow = await Escrow.findById(escrowId).session(session);
+
+            if (!escrow) {
+                const error = new Error("Escrow record not found");
+                error.statusCode = 404;
+                throw error;
+            }
+
+            // Only disputed escrows can be resolved.
+            if (escrow.escrowStatus !== "DISPUTED") {
+                const error = new Error(
+                    `Cannot resolve escrow. Current status is ${escrow.escrowStatus}, expected DISPUTED.`
+                );
+                error.statusCode = 409;
+                throw error;
+            }
+
+            // Validate the amount before moving money.
+            if (!Number.isFinite(escrow.amount) || escrow.amount <= 0) {
+                throw new Error("Invalid escrow amount");
+            }
+
+            // 3. Calculate the financial outcome.
+            const platformFee = resolution === "FORCED_RELEASED"
+                ? Math.round(escrow.amount * 0.05 * 100) / 100
+                : 0;
+
+            const artisanPayout = escrow.amount - platformFee;
+
+            // 4. Update the recipient's wallet.
+            if (resolution === "REFUNDED") {
+
+                const clientWallet = await Wallet.findOneAndUpdate(
+                    { user: escrow.client },
+                    {
+                        $inc: {
+                            balance: escrow.amount
+                        }
+                    },
+                    {
+                        new: true,
+                        session,
+                        runValidators: true
+                    }
+                );
+
+                if (!clientWallet) {
+                    throw new Error("Client wallet not found for refund");
+                }
+
+            } else if (resolution === "FORCED_RELEASED") {
+
+                const artisanWallet = await Wallet.findOneAndUpdate(
+                    { user: escrow.artisan },
+                    {
+                        $inc: {
+                            balance: artisanPayout
+                        }
+                    },
+                    {
+                        new: true,
+                        session,
+                        runValidators: true
+                    }
+                );
+
+                if (!artisanWallet) {
+                    throw new Error("Artisan wallet not found for payout");
+                }
+            }
+
+            // 5. Update the platform wallet.
+            const platformUpdate = {
+                $inc: {
+                    escrowBalance: -escrow.amount
+                }
+            };
+
+            if (resolution === "FORCED_RELEASED") {
+                platformUpdate.$inc.totalFees = platformFee;
+            }
+
+            const platformWallet = await PlatformWallet.findOneAndUpdate(
+                { key: "main" },
+                platformUpdate,
+                {
+                    new: true,
+                    session
+                }
+            );
+
+            if (!platformWallet) {
+                throw new Error("Platform wallet not found");
+            }
+
+            // 6. Record the financial transaction.
+            const transactionReference = (prefix) =>
+                `${prefix}-${crypto.randomBytes(6)
+                    .toString("hex")
+                    .toUpperCase()}`;
+
+            if (resolution === "REFUNDED") {
+
+                // Record the money returned to the client.
+                await Transaction.create(
+                    [{
+                        user: escrow.client,
+                        job: escrow.job,
+                        amount: escrow.amount,
+                        type: "escrow_refund",
+                        status: "successful",
+                        reference: transactionReference("REF"),
+                        description: "Escrow refunded following admin dispute resolution"
+                    }],
+
+                    {
+                        session,
+                        ordered: true
+                    }
+                );
+
+            } else if (resolution === "FORCED_RELEASED") {
+
+                // Record the artisan's actual payout.
+                await Transaction.create(
+                    [{
+                        user: escrow.artisan,
+                        job: escrow.job,
+                        amount: artisanPayout,
+                        type: "job_payment_release",
+                        status: "successful",
+                        reference: transactionReference("PAY"),
+                        description: "Artisan payout following admin dispute resolution"
+                    }],
+                    { session }
+                );
+
+                // Record the platform's fee separately.
+                await Transaction.create(
+                    [{
+                        job: escrow.job,
+                        amount: platformFee,
+                        type: "platform_fee",
+                        status: "successful",
+                        reference: transactionReference("FEE"),
+                        description: "5% platform fee from forced escrow release"
+                    }],
+                    {
+                        session,
+                        ordered: true }
+                );
+            }
+
+            // 7. Update the escrow lifecycle.
+            escrow.escrowStatus = resolution;
+            escrow.platformFee = platformFee;
+            escrow.resolvedBy = adminId;
+
+            escrow.disputeReason =
+                `${escrow.disputeReason || ""} [Resolved by Admin]`.trim();
+
+            await escrow.save({ session });
+
+            resolvedEscrow = escrow;
+        });
+
+        // 8. Respond only after the transaction commits.
         return res.status(200).json({
             success: true,
             message: `Dispute successfully resolved. Funds have been ${resolution}.`,
-            escrow
+            escrow: resolvedEscrow
         });
 
     } catch (error) {
-        await session.abortTransaction();
 
-        // 400 for bad input/state, 500 for actual server crashes
-        const statusCode = error.message.includes("Validation") || error.message.includes("Cannot resolve") ? 400 : 500;
+        if (session.inTransaction()) {
+            await session.abortTransaction();
+        }
 
-        return res.status(statusCode).json({
+        if (error.statusCode && error.statusCode < 500) {
+            console.warn("Dispute resolution rejected:", error.message);
+        } else {
+            console.error("Unexpected dispute resolution error:", error);
+        }
+
+        return res.status(error.statusCode || 500).json({
             success: false,
             message: error.message
         });
+
     } finally {
-        session.endSession();
+        await session.endSession();
     }
 };
 

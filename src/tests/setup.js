@@ -13,6 +13,7 @@ beforeAll(async () => {
     }
 
     await mongoose.connect(uri);
+    await mongoose.connection.syncIndexes();
 });
 
 afterAll(async () => {

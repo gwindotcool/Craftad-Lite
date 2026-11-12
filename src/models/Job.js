@@ -1,4 +1,5 @@
-const mongoose = require('mongoose')
+
+const mongoose = require('mongoose');
 
 const jobSchema = new mongoose.Schema({
     customer: {
@@ -6,15 +7,19 @@ const jobSchema = new mongoose.Schema({
         ref: "User",
         required: true,
     },
+
     title: {
         type: String,
         required: true,
         trim: true
     },
+
     description: {
         type: String,
         required: true,
+        trim: true
     },
+
     category: {
         type: String,
         enum: [
@@ -28,16 +33,51 @@ const jobSchema = new mongoose.Schema({
         ],
         required: true,
     },
+
+    // Optional customer budget guidance
     budget: {
         type: Number,
-        required: true,
         min: 5000,
+        default: null
     },
+
+    // Set only after an offer has been explicitly accepted
     agreedPrice: {
         type: Number,
         min: 5000,
-        default: 5000,
+        default: null
     },
+
+    // Uploaded files are stored externally.
+    // MongoDB stores their metadata and storage references.
+    media: [{
+        url: {
+            type: String,
+            required: true
+        },
+        key: {
+            type: String,
+            required: true
+        },
+        mimeType: {
+            type: String,
+            required: true
+        },
+        size: {
+            type: Number,
+            required: true,
+            min: 1
+        },
+        originalName: {
+            type: String,
+            required: true
+        },
+        uploadedAt: {
+            type: Date,
+            default: Date.now
+        }
+    }],
+
     location: {
         type: String,
         required: true,
@@ -56,15 +96,22 @@ const jobSchema = new mongoose.Schema({
         ],
         default: "open"
     },
+
     assignedArtisan: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "ArtisanProfile",
         default: null
     },
 
-},{ timestamps: true, versionKey: false },);
+    applicationRevision: {
+        type: Number,
+        default: 0,
+        min: 0
+    },
 
-module.exports = mongoose.model(
-    "Job",
-    jobSchema
-);
+}, {
+    timestamps: true,
+    versionKey: false
+});
+
+module.exports = mongoose.model("Job", jobSchema);

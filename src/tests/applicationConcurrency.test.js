@@ -1,0 +1,346 @@
+
+require("./setup.js");
+
+process.env.JWT_SECRET = "test_super_secret_key_for_jest";
+process.env.NODE_ENV = "test";
+
+const request = require("supertest");
+const app = require("../../app");
+const jwt = require("jsonwebtoken");
+
+const User = require("../models/User");
+const Job = require("../models/Job");
+const Application = require("../models/Application");
+const ArtisanProfile = require("../models/ArtisanProfile");
+const Wallet = require("../models/Wallet");
+const PlatformWallet = require("../models/PlatformWallet");
+const Escrow = require("../models/Escrow");
+const Transaction = require("../models/Transaction");
+
+// --------------------------------------------------
+// 1. TEST CONSTANTS
+// --------------------------------------------------
+
+const INITIAL_BALANCE = 100000;
+const AGREED_PRICE = 20000;
+
+// --------------------------------------------------
+// 2. AUTHENTICATION HELPERS
+// --------------------------------------------------
+
+const generateToken = (id, role) => {
+    return jwt.sign(
+        {
+            _id: id,
+            id,
+            userId: id,
+            role
+        },
+        process.env.JWT_SECRET
+    );
+};
+
+const authenticatedRequest = (method, url, token) => {
+    return request(app)[method](url)
+        .set("Authorization", `Bearer ${token}`);
+};
+
+// --------------------------------------------------
+// 3. TEST SUITE
+// --------------------------------------------------
+
+describe("Application Concurrency Protection", () => {
+    let client;
+    let artisanA;
+    let artisanB;
+
+    let clientToken;
+    let artisanBToken;
+
+
+    let job;
+    let applicationA;
+
+    // --------------------------------------------------
+    // 4. PREPARE TEST DATA BEFORE EACH TEST
+    // --------------------------------------------------
+
+    beforeEach(async () => {
+        // Create the customer.
+        client = await User.create({
+            fullName: "Concurrency Client",
+            email: "concurrency-client@test.com",
+            password: "password",
+            role: "customer"
+        });
+
+        // Create the first artisan.
+        artisanA = await User.create({
+            fullName: "Artisan A",
+            email: "artisan-a@test.com",
+            password: "password",
+            role: "artisan"
+        });
+
+        // Create the second artisan.
+        artisanB = await User.create({
+            fullName: "Artisan B",
+            email: "artisan-b@test.com",
+            password: "password",
+            role: "artisan"
+        });
+
+        // Generate authentication tokens.
+        clientToken = generateToken(client._id, client.role);
+        artisanBToken = generateToken(artisanB._id, artisanB.role);
+
+        // Give the customer enough money to accept the application.
+        await Wallet.create({
+            user: client._id,
+            balance: INITIAL_BALANCE,
+            currency: "NGN"
+        });
+
+        // Create an open job.
+        job = await Job.create({
+            customer: client._id,
+            title: "Fix a leaking bathroom pipe",
+            description: "Repair the leaking bathroom pipe.",
+            category: "plumber",
+            budget: AGREED_PRICE,
+            location: "Lagos",
+            status: "open"
+        });
+
+        // Artisan A has already applied.
+        applicationA = await Application.create({
+            job: job._id,
+            artisan: artisanA._id,
+            message: "I can fix this plumbing issue.",
+            proposedPrice: AGREED_PRICE,
+            status: "pending"
+        });
+    });
+
+    // --------------------------------------------------
+    // 5. APPLICATION VS ACCEPTANCE CONCURRENCY TEST
+    // --------------------------------------------------
+
+    it("should prevent a competing application from remaining pending after another application is accepted", async () => {
+
+        // Request 1: Customer accepts Artisan A's application.
+        const acceptPromise = authenticatedRequest(
+            "patch",
+            `/api/applications/accept/${applicationA._id}`,
+            clientToken
+        );
+
+        // Request 2: Artisan B attempts to apply for the same job.
+        const applyPromise = authenticatedRequest(
+            "post",
+            `/api/applications/apply/${job._id}`,
+            artisanBToken
+        ).send({
+            proposedPrice: AGREED_PRICE,
+            message: "I am also available for this job."
+        });
+
+        // Execute both HTTP requests concurrently.
+        const [acceptResponse, applyResponse] = await Promise.all([
+            acceptPromise,
+            applyPromise
+        ]);
+
+        // --------------------------------------------------
+        // 6. CHECK THE HTTP RESPONSES
+        // --------------------------------------------------
+
+        // Acceptance must succeed.
+        expect(acceptResponse.statusCode).toBe(200);
+        expect(acceptResponse.body.success).toBe(true);
+
+        // Artisan B can either:
+        // 1. Be rejected because the job was already assigned.
+        // 2. Apply first, then have the application rejected
+        //    by the acceptance transaction.
+        expect([201, 409]).toContain(applyResponse.statusCode);
+
+        // --------------------------------------------------
+        // 7. CHECK THE FINAL JOB STATE
+        // --------------------------------------------------
+
+        const updatedJob = await Job.findById(job._id);
+
+        expect(updatedJob.status).toBe("assigned");
+        expect(updatedJob.assignedArtisan).toBeTruthy();
+        expect(updatedJob.agreedPrice).toBe(AGREED_PRICE);
+
+        // Confirm the assigned profile belongs to Artisan A.
+        const assignedProfile = await ArtisanProfile.findOne({
+            user: artisanA._id
+        });
+
+        expect(assignedProfile).not.toBeNull();
+
+        expect(
+            updatedJob.assignedArtisan.toString()
+        ).toBe(
+            assignedProfile._id.toString()
+        );
+
+        // --------------------------------------------------
+        // 8. CHECK THE APPLICATION RECORDS
+        // --------------------------------------------------
+
+        const updatedApplicationA = await Application.findById(
+            applicationA._id
+        );
+
+        expect(updatedApplicationA.status).toBe("accepted");
+
+        const applicationB = await Application.findOne({
+            job: job._id,
+            artisan: artisanB._id
+        });
+
+        if (applyResponse.statusCode === 201) {
+            // Artisan B applied before the acceptance transaction
+            // finished, so the competing application must be rejected.
+            expect(applicationB).not.toBeNull();
+            expect(applicationB.status).toBe("rejected");
+        } else {
+            // The job was already assigned when Artisan B tried to apply.
+            expect(applicationB).toBeNull();
+        }
+
+        // No application for this job should remain pending.
+        const pendingApplications = await Application.countDocuments({
+            job: job._id,
+            status: "pending"
+        });
+
+        expect(pendingApplications).toBe(0);
+
+        // --------------------------------------------------
+        // 9. CHECK THE CUSTOMER'S WALLET
+        // --------------------------------------------------
+
+        const updatedWallet = await Wallet.findOne({
+            user: client._id
+        });
+
+        expect(updatedWallet.balance).toBe(
+            INITIAL_BALANCE - AGREED_PRICE
+        );
+
+        // --------------------------------------------------
+        // 10. CHECK THE PLATFORM WALLET
+        // --------------------------------------------------
+
+        const platformWallet = await PlatformWallet.findOne({
+            key: "main"
+        });
+
+        expect(platformWallet).not.toBeNull();
+
+        expect(platformWallet.escrowBalance).toBe(
+            AGREED_PRICE
+        );
+
+        // --------------------------------------------------
+        // 11. CHECK THE ESCROW RECORD
+        // --------------------------------------------------
+
+        const escrows = await Escrow.find({
+            job: job._id
+        });
+
+        expect(escrows).toHaveLength(1);
+        // Only one financial transaction should exist.
+        const transactions = await Transaction.find({
+            job: job._id,
+            type: "job_payment_escrow"
+        });
+
+        expect(transactions).toHaveLength(1);
+        expect(transactions[0].amount).toBe(AGREED_PRICE);
+        expect(transactions[0].status).toBe("successful");
+
+        expect(escrows[0].amount).toBe(AGREED_PRICE);
+        expect(escrows[0].escrowStatus).toBe("HELD");
+        expect(escrows[0].paymentStatus).toBe("paid");
+
+    });
+
+    it("should reject an application when the job has already been assigned", async () => {
+        // First, the customer accepts Artisan A's application.
+        const acceptResponse = await authenticatedRequest(
+            "patch",
+            `/api/applications/accept/${applicationA._id}`,
+            clientToken
+        );
+
+        expect(acceptResponse.statusCode).toBe(200);
+
+        // Now Artisan B tries to apply after assignment.
+        const applyResponse = await authenticatedRequest(
+            "post",
+            `/api/applications/apply/${job._id}`,
+            artisanBToken
+        ).send({
+            proposedPrice: AGREED_PRICE,
+            message: "I am also available for this job."
+        });
+
+        expect(applyResponse.statusCode).toBe(409);
+
+        // Artisan B's application must not exist.
+        const applicationB = await Application.findOne({
+            job: job._id,
+            artisan: artisanB._id
+        });
+
+        expect(applicationB).toBeNull();
+
+        // The job must still belong to Artisan A.
+        const updatedJob = await Job.findById(job._id);
+
+        expect(updatedJob.status).toBe("assigned");
+
+        const assignedProfile = await ArtisanProfile.findOne({
+            user: artisanA._id
+        });
+        expect(assignedProfile).not.toBeNull();
+
+        expect(updatedJob.assignedArtisan.toString()).toBe(
+            assignedProfile._id.toString()
+        );
+
+        // The customer must only have been charged once.
+        const updatedWallet = await Wallet.findOne({
+            user: client._id
+        });
+
+        expect(updatedWallet.balance).toBe(
+            INITIAL_BALANCE - AGREED_PRICE
+        );
+
+        // Only one escrow should exist.
+        const escrows = await Escrow.find({
+            job: job._id
+        });
+
+        expect(escrows).toHaveLength(1);
+        // Only one financial transaction should exist.
+        const transactions = await Transaction.find({
+            job: job._id,
+            type: "job_payment_escrow"
+        });
+
+        expect(transactions).toHaveLength(1);
+        expect(transactions[0].amount).toBe(AGREED_PRICE);
+        expect(transactions[0].status).toBe("successful");
+
+    });
+});
+

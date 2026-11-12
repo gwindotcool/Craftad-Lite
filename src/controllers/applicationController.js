@@ -8,53 +8,172 @@ const Wallet = require("../models/Wallet");
 const Transaction = require("../models/Transaction");
 const Escrow = require("../models/Escrow");
 const crypto = require("crypto");
+const Conversation = require("../models/Conversation");
 const { reconcileApplicationAcceptance } = require("../services/paymentReconciliationService");
 
-exports.applyForJob = async (req, res) => {
-    try {
-        const { jobId } = req.params;
-        const artisanId = req.user.id;
+        exports.applyForJob = async (req, res) => {
+            let session;
 
-        if (!artisanId) return res.status(401).json({ success: false, message: "Unauthorized: Missing user ID" });
+            try {
+                const { jobId } = req.params;
+                const artisanId = req.user.id;
 
-        const { proposedPrice, message } = req.body;
+                if (!artisanId) {
+                    return res.status(401).json({
+                        success: false,
+                        message: "Unauthorized: Missing user ID"
+                    });
+                }
 
-        const job = await Job.findById(jobId);
-        if (!job) return res.status(404).json({ success: false, message: "Job not found" });
-        if (job.status !== "open") return res.status(400).json({ success: false, message: "Job not available" });
+                const { proposedPrice, message } = req.body;
 
-        if (job.customer.toString() === artisanId.toString()) {
-            return res.status(400).json({ success: false, message: "You cannot apply to your own job" });
-        }
+                if (typeof message !== "string" || !message.trim()) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Please include a message with your application."
+                    });
+                }
 
-        const existingApplication = await Application.findOne({ artisan: artisanId, job: jobId });
-        if (existingApplication) {
-            return res.status(400).json({ success: false, message: "You have already applied for this job" });
-        }
+                // 1. Start MongoDB session
+                session = await mongoose.startSession();
 
-        const application = await Application.create({
-            artisan: artisanId,
-            job: job._id,
-            proposedPrice,
-            message
-        });
+                let application;
+                let customerId;
+                let createdJobId;
 
-        await createNotification({
-            user: job.customer,
-            sender: artisanId,
-            type: "JOB_APPLICATION",
-            title: "New Job Application",
-            message: "An artisan has applied for your job.",
-            job: job._id
-        });
+                // 2. Start transaction
+                await session.withTransaction(async () => {
 
-        return res.status(201).json({ success: true, message: "Application created successfully", application });
+                    // 3. Find the job inside the transaction
+                    const job = await Job.findById(jobId).session(session);
 
-    } catch (error) {
-        console.error(`[Apply For Job Error - Artisan ${req.user?.id}]:`, error);
-        return res.status(500).json({ success: false, message: "Internal server error while applying for job." });
-    }
-};
+                    if (!job) {
+                        const error = new Error("Job not found");
+                        error.statusCode = 404;
+                        throw error;
+                    }
+
+                    if (job.status !== "open" || job.assignedArtisan != null) {
+                        const error = new Error("Job not available");
+                        error.statusCode = 409;
+                        throw error;
+                    }
+
+                    // 4. Prevent customers from applying to their own jobs
+                    if (job.customer.toString() === artisanId.toString()) {
+                        const error = new Error("You cannot apply to your own job");
+                        error.statusCode = 400;
+                        throw error;
+                    }
+
+                    // 5. Check for an existing application
+                    const existingApplication = await Application.findOne({
+                        artisan: artisanId,
+                        job: jobId
+                    }).session(session);
+
+                    if (existingApplication) {
+                        const error = new Error("You have already applied for this job");
+                        error.statusCode = 409;
+                        throw error;
+                    }
+
+                    // 6. Atomically confirm job availability and increment revision
+                    const jobUpdate = await Job.updateOne(
+                        {
+                            _id: jobId,
+                            status: "open",
+                            assignedArtisan: null
+                        },
+                        {
+                            $inc: {
+                                applicationRevision: 1
+                            }
+                        },
+                        { session }
+                    );
+
+                    if (jobUpdate.matchedCount !== 1) {
+                        const error = new Error("Job is no longer available");
+                        error.statusCode = 409;
+                        throw error;
+                    }
+
+                    // 7. Create application inside the transaction
+                    const createdApplications = await Application.create(
+                        [
+                            {
+                                artisan: artisanId,
+                                job: job._id,
+                                proposedPrice: null,
+                                message
+                            }
+                        ],
+                        { session }
+                    );
+
+                    application = createdApplications[0];
+
+                // Create a private conversation for this application.
+                    await Conversation.create(
+                        [{
+                            application: application._id,
+                            job: job._id,
+                            customer: job.customer,
+                            artisan: artisanId
+                        }],
+                        { session }
+                    );
+
+                    customerId = job.customer;
+                    createdJobId = job._id;
+                });
+
+                // 8. Transaction has committed. Send notification.
+                try {
+                    await createNotification({
+                        user: customerId,
+                        sender: artisanId,
+                        type: "JOB_APPLICATION",
+                        title: "New Job Application",
+                        message: "An artisan has applied for your job.",
+                        job: createdJobId
+                    });
+                } catch (notificationError) {
+                    console.error("Application notification error:", notificationError);
+                }
+
+                return res.status(201).json({
+                    success: true,
+                    message: "Application created successfully",
+                    application
+                });
+
+            } catch (error) {
+                console.error(
+                    `[Apply For Job Error - Artisan ${req.user?.id}]:`,
+                    error
+                );
+
+                if (error.code === 11000) {
+                    return res.status(409).json({
+                        success: false,
+                        message: "You have already applied for this job"
+                    });
+                }
+
+                return res.status(error.statusCode || 500).json({
+                    success: false,
+                    message: error.message || "Internal server error while applying for job."
+                });
+
+            } finally {
+                if (session) {
+                    await session.endSession();
+                }
+            }
+        };
+
 
 exports.getJobApplications = async (req, res) => {
     try {
@@ -146,7 +265,8 @@ exports.acceptApplication = async (req, res) => {
                 {
                     _id: application.job,
                     customer: clientId,
-                    status: "open"
+                    status: "open",
+                    assignedArtisan: null
                 },
                 {
                     $set: {

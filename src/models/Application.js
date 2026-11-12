@@ -1,46 +1,73 @@
+
 const mongoose = require("mongoose");
-const {Schema} = require("mongoose");
+const { Schema } = mongoose;
 
 const ApplicationSchema = new Schema({
-    artisan : {
+    artisan: {
         type: Schema.Types.ObjectId,
         ref: 'User',
         required: true
     },
-    job : {
-        type:Schema.Types.ObjectId,
+
+    job: {
+        type: Schema.Types.ObjectId,
         ref: 'Job',
-        required: true,
+        required: true
     },
-    message : {
+
+    message: {
         type: String,
         required: true,
         trim: true
-      },
-    proposedPrice : {
-        type: Number,
-        required: true,
-        min: 0,
     },
-    status : {
+
+    // Artisan's original price when applying.
+    // This must not change during negotiation.
+    proposedPrice: {
+        type: Number,
+        min: 5000,
+        default: null
+    },
+
+    // Latest explicitly accepted negotiation price.
+    // Null means no price agreement exists yet.
+    agreedPrice: {
+        type: Number,
+        min: 5000,
+        default: null
+    },
+
+    // Reference to the latest accepted offer.
+    currentOffer: {
+        type: Schema.Types.ObjectId,
+        ref: 'PriceOffer',
+        default: null
+    },
+
+    status: {
         type: String,
         enum: [
             "pending",
+            "negotiating",
+            "price_agreed",
             "accepted",
             "rejected",
+            "withdrawn"
         ],
-        default: "pending",
+        default: "pending"
     }
-},{
+
+}, {
     timestamps: true
-})
+});
+
+// Prevent the same artisan from applying to the same job twice.
 ApplicationSchema.index(
     { artisan: 1, job: 1 },
     { unique: true }
 );
 
-module.exports = mongoose.model
-(
+module.exports = mongoose.model(
     "Application",
     ApplicationSchema
 );
