@@ -17,7 +17,7 @@ exports.getMyNotifications = async (req, res) => {
         // Run data fetching, total count, and unread count in parallel
         const [notifications, total, unreadCount] = await Promise.all([
             Notification.find(filter)
-                .populate("sender", "firstName lastName profilePicture")
+                .populate("sender", "fullName")
                 .populate("job", "title status")
                 .sort({ createdAt: -1 })
                 .skip(skip)
@@ -56,7 +56,11 @@ exports.markAllAsRead = async (req, res) => {
                 isRead: false
             },
             {
-                $set: { isRead: true }
+                $set: {
+                    isRead: true,
+                    readAt: new Date()
+
+                }
             }
         );
 
@@ -83,7 +87,10 @@ exports.markAsRead = async (req, res) => {
                 user: req.user.id
             },
             {
-                $set: { isRead: true }
+                $set: {
+                    isRead: true,
+                    readAt: new Date()
+                }
             },
             { new: true }
         );

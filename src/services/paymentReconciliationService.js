@@ -1,59 +1,261 @@
+
 const mongoose = require("mongoose");
+
 const Application = require("../models/Application");
 const Job = require("../models/Job");
 const ArtisanProfile = require("../models/ArtisanProfile");
+const PriceOffer = require("../models/PriceOffer");
 const Escrow = require("../models/Escrow");
 const Transaction = require("../models/Transaction");
 
-const reconcileApplicationAcceptance = async ({ applicationId, clientId }) => {
-    // 1. INPUT VALIDATION: Stop CastErrors before they hit the database.
-    if (!mongoose.isValidObjectId(applicationId) || !mongoose.isValidObjectId(clientId)) {
-        return { status: "unresolved", reason: "Invalid application or client ID format." };
+const reconcileApplicationAcceptance = async ({
+                                                  applicationId,
+                                                  clientId
+                                              }) => {
+    if (
+        !mongoose.isValidObjectId(applicationId) ||
+        !mongoose.isValidObjectId(clientId)
+    ) {
+        return {
+            status: "unresolved",
+            reason: "Invalid application or client ID format."
+        };
     }
 
     try {
-        // 2. INITIAL FETCH
-        const application = await Application.findById(applicationId).read("primary").lean();
-        if (!application) return { status: "unresolved", reason: "Application not found." };
+        // 1. Read the application.
+        const application = await Application.findById(applicationId)
+            .read("primary")
+            .lean();
 
-        // 3. PARALLEL I/O: Fetch independent records concurrently to cut latency by 60%.
+        if (!application) {
+            return {
+                status: "unresolved",
+                reason: "Application not found."
+            };
+        }
+
+        if (application.status !== "accepted") {
+            return {
+                status: "unresolved",
+                reason: `Application status is ${application.status}.`
+            };
+        }
+
+        // 2. The application must point to its accepted final offer.
+        if (!application.currentOffer) {
+            return {
+                status: "unresolved",
+                reason: "Application has no current price offer."
+            };
+        }
+
+        const finalOffer = await PriceOffer.findOne({
+            _id: application.currentOffer,
+            application: application._id
+        })
+            .read("primary")
+            .lean();
+
+        if (!finalOffer) {
+            return {
+                status: "unresolved",
+                reason: "Accepted price offer not found."
+            };
+        }
+
+        if (finalOffer.status !== "accepted") {
+            return {
+                status: "unresolved",
+                reason: `Price offer status is ${finalOffer.status}.`
+            };
+        }
+
+        const toId = (value) => value?.toString();
+        const money = (value) => Math.round(Number(value || 0));
+
+        if (toId(finalOffer.proposedBy) !== toId(application.artisan)) {
+            return {
+                status: "unresolved",
+                reason: "Price offer proposer does not match the application artisan."
+            };
+        }
+
+        if (toId(finalOffer.respondedBy) !== toId(clientId)) {
+            return {
+                status: "unresolved",
+                reason: "Price offer was not accepted by this customer."
+            };
+        }
+
+        const targetAmount = money(finalOffer.amount);
+
+        if (!Number.isFinite(targetAmount) || targetAmount < 5000) {
+            return {
+                status: "unresolved",
+                reason: "Accepted price offer amount is invalid."
+            };
+        }
+
+        // 3. Read the job, artisan profile, and escrow.
         const [job, artisanProfile, escrow] = await Promise.all([
-            Job.findOne({ _id: application.job, customer: clientId }).read("primary").lean(),
-            ArtisanProfile.findOne({ user: application.artisan }).read("primary").lean(),
-            Escrow.findOne({ job: application.job }).read("primary").lean()
+            Job.findOne({
+                _id: application.job,
+                customer: clientId
+            })
+                .read("primary")
+                .lean(),
+
+            ArtisanProfile.findOne({
+                user: application.artisan
+            })
+                .read("primary")
+                .lean(),
+
+            Escrow.findOne({
+                job: application.job
+            })
+                .read("primary")
+                .lean()
         ]);
 
-        if (!job) return { status: "unresolved", reason: "Job not found or customer mismatch." };
-        if (!artisanProfile) return { status: "unresolved", reason: "Assigned Artisan profile not found." };
-        if (!escrow) return { status: "unresolved", reason: "Escrow record not found for this job." };
+        if (!job) {
+            return {
+                status: "unresolved",
+                reason: "Job not found or customer mismatch."
+            };
+        }
 
-        // 4. DEPENDENT FETCH: We need the escrow reference for this.
-        const transaction = await Transaction.findOne({ reference: escrow.reference }).read("primary").lean();
-        if (!transaction) return { status: "unresolved", reason: "Transaction record missing for escrow reference." };
+        if (!artisanProfile) {
+            return {
+                status: "unresolved",
+                reason: "Assigned Artisan profile not found."
+            };
+        }
 
-        // 5. GRANULAR ASSERTIONS: Pinpoint exact failures for logging/debugging.
-        const toId = (val) => val?.toString();
-        const money = (val) => Math.round(Number(val || 0)); // Kill floating point risks
+        if (!escrow) {
+            return {
+                status: "unresolved",
+                reason: "Escrow record not found for this job."
+            };
+        }
 
-        const targetAmount = money(application.proposedPrice);
+        // 4. Verify the assignment and agreed price.
+        if (job.status !== "assigned") {
+            return {
+                status: "unresolved",
+                reason: `Job status is ${job.status}.`
+            };
+        }
 
-        if (application.status !== "accepted") return { status: "unresolved", reason: `Application status is ${application.status}.` };
-        if (job.status !== "assigned") return { status: "unresolved", reason: `Job status is ${job.status}.` };
-        if (toId(job.assignedArtisan) !== toId(artisanProfile._id)) return { status: "unresolved", reason: "Job assignedArtisan mismatch." };
+        if (
+            toId(job.assignedArtisan) !== toId(artisanProfile._id)
+        ) {
+            return {
+                status: "unresolved",
+                reason: "Job assignedArtisan mismatch."
+            };
+        }
 
-        if (toId(escrow.client) !== toId(clientId)) return { status: "unresolved", reason: "Escrow client mismatch." };
-        if (toId(escrow.artisan) !== toId(application.artisan)) return { status: "unresolved", reason: "Escrow artisan mismatch." };
-        if (money(escrow.amount) !== targetAmount) return { status: "unresolved", reason: "Escrow amount mismatch." };
-        if (escrow.paymentStatus !== "paid") return { status: "unresolved", reason: `Escrow payment status is ${escrow.paymentStatus}.` };
-        if (escrow.escrowStatus !== "HELD") return { status: "unresolved", reason: `Escrow status is ${escrow.escrowStatus}.` };
+        if (money(application.agreedPrice) !== targetAmount) {
+            return {
+                status: "unresolved",
+                reason: "Application agreedPrice does not match accepted offer."
+            };
+        }
 
-        if (toId(transaction.user) !== toId(clientId)) return { status: "unresolved", reason: "Transaction user mismatch." };
-        if (toId(transaction.job) !== toId(job._id)) return { status: "unresolved", reason: "Transaction job mismatch." };
-        if (money(transaction.amount) !== targetAmount) return { status: "unresolved", reason: "Transaction amount mismatch." };
-        if (transaction.type !== "job_payment_escrow") return { status: "unresolved", reason: `Transaction type is ${transaction.type}.` };
-        if (transaction.status !== "successful") return { status: "unresolved", reason: `Transaction status is ${transaction.status}.` };
+        if (money(job.agreedPrice) !== targetAmount) {
+            return {
+                status: "unresolved",
+                reason: "Job agreedPrice does not match accepted offer."
+            };
+        }
 
-        // 6. SUCCESS
+        // 5. Verify escrow.
+        if (toId(escrow.client) !== toId(clientId)) {
+            return {
+                status: "unresolved",
+                reason: "Escrow client mismatch."
+            };
+        }
+
+        if (toId(escrow.artisan) !== toId(application.artisan)) {
+            return {
+                status: "unresolved",
+                reason: "Escrow artisan mismatch."
+            };
+        }
+
+        if (money(escrow.amount) !== targetAmount) {
+            return {
+                status: "unresolved",
+                reason: "Escrow amount does not match accepted offer."
+            };
+        }
+
+        if (escrow.paymentStatus !== "paid") {
+            return {
+                status: "unresolved",
+                reason: `Escrow payment status is ${escrow.paymentStatus}.`
+            };
+        }
+
+        if (escrow.escrowStatus !== "HELD") {
+            return {
+                status: "unresolved",
+                reason: `Escrow status is ${escrow.escrowStatus}.`
+            };
+        }
+
+        // 6. Verify the financial transaction.
+        const transaction = await Transaction.findOne({
+            reference: escrow.reference
+        })
+            .read("primary")
+            .lean();
+
+        if (!transaction) {
+            return {
+                status: "unresolved",
+                reason: "Transaction record missing for escrow reference."
+            };
+        }
+
+        if (toId(transaction.user) !== toId(clientId)) {
+            return {
+                status: "unresolved",
+                reason: "Transaction user mismatch."
+            };
+        }
+
+        if (toId(transaction.job) !== toId(job._id)) {
+            return {
+                status: "unresolved",
+                reason: "Transaction job mismatch."
+            };
+        }
+
+        if (money(transaction.amount) !== targetAmount) {
+            return {
+                status: "unresolved",
+                reason: "Transaction amount does not match accepted offer."
+            };
+        }
+
+        if (transaction.type !== "job_payment_escrow") {
+            return {
+                status: "unresolved",
+                reason: `Transaction type is ${transaction.type}.`
+            };
+        }
+
+        if (transaction.status !== "successful") {
+            return {
+                status: "unresolved",
+                reason: `Transaction status is ${transaction.status}.`
+            };
+        }
+
         return {
             status: "confirmed",
             applicationId: application._id,
@@ -63,12 +265,13 @@ const reconcileApplicationAcceptance = async ({ applicationId, clientId }) => {
         };
 
     } catch (error) {
-        // 7. INFRASTRUCTURE BOUNDARY: Don't mask database crashes as "unresolved" logic.
         console.error("[Reconciliation Error]:", error);
-        return { status: "error", reason: "Internal database or execution error." };
+
+        return {
+            status: "error",
+            reason: "Internal database or execution error."
+        };
     }
 };
 
-module.exports = {
-    reconcileApplicationAcceptance
-};
+module.exports = { reconcileApplicationAcceptance };

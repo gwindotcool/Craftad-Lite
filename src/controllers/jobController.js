@@ -332,24 +332,49 @@ exports.rejectJob = async (req, res) => {
         }).session(session);
 
         if (!job) {
-            return res.status(400).json({
-                success: false,
-                message: "Job cannot be rejected. It is either not assigned to you, already in progress, or completed."
-            });
+            throw Object.assign(
+                new Error("Job cannot be rejected. It is either not assigned to you, already in progress, or completed."),
+                { statusCode: 400 }
+            );
         }
 
-        const refundAmount = job.agreedPrice;
+        const refundAmount = job.agreedPrice
+        if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
+            throw new Error("Invalid escrow refund amount.");
+        }
+
+        const escrow = await Escrow.findOne({
+            job: job._id,
+            escrowStatus: "HELD"
+        }).session(session);
+
+        if (!escrow) {
+            throw new Error("Held escrow record not found for this job.");
+        }
 
         job.status = "open";
         job.assignedArtisan = null;
-        job.agreedPrice = 0;
+        job.agreedPrice = null;
         await job.save({ session });
 
-        await Application.findOneAndUpdate(
-            { job: job._id, artisan: artisanUserId, status: "accepted" },
-            { status: "withdrawn" },
-            { session }
+        const withdrawnApplication = await Application.findOneAndUpdate(
+            {
+                job: job._id,
+                artisan: artisanUserId,
+                status: "accepted"
+            },
+            {
+                $set: { status: "withdrawn" }
+            },
+            {
+                session,
+                new: true
+            }
         );
+
+        if (!withdrawnApplication) {
+            throw new Error("Accepted application not found for this artisan.");
+        }
 
         const platformWallet = await PlatformWallet.findOneAndUpdate(
             { key: "main" },
@@ -370,6 +395,10 @@ exports.rejectJob = async (req, res) => {
         if (!clientWallet) {
             throw new Error("Client wallet not found for refund.");
         }
+
+        escrow.escrowStatus = "REFUNDED";
+        await escrow.save({ session });
+
 
         const refundRef = `REF-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
         await Transaction.create([{
@@ -402,9 +431,11 @@ exports.rejectJob = async (req, res) => {
         if (session.inTransaction()) await session.abortTransaction();
         console.error(`[Job Rejection Error - Job ${req.params?.jobId}]:`, error);
 
-        return res.status(500).json({
+        return res.status(error.statusCode || 500).json({
             success: false,
-            message: "Internal server error during job rejection. No funds were moved."
+            message: error.statusCode
+                ? error.message
+                : "Internal server error during job rejection. No funds were moved."
         });
     } finally {
         await session.endSession();

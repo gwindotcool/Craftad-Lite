@@ -1,127 +1,281 @@
+const mongoose = require("mongoose");
 const Message = require("../models/Message");
-const Job = require("../models/Job");
+const Conversation = require("../models/Conversation");
+const Application = require("../models/Application");
 
-exports.getChatHistory = async (req, res) => {
+// Get all conversations belonging to the logged-in user
+exports.getUserConversations = async (req, res) => {
     try {
-        const { jobId } = req.params;
-        const userId = req.user.id; // Fix your auth middleware to standardize this
+        const userId = req.user.id;
 
-        // 1. Pagination Setup (Default to fetching the latest 50 messages)
-        const limit = parseInt(req.query.limit, 10) || 50;
-        const page = parseInt(req.query.page, 10) || 1;
-        const skip = (page - 1) * limit;
-
-        // 2. Find the Job, SELECT only what you need, and use .lean() for speed
-        const job = await Job.findById(jobId)
-            .select("customer assignedArtisan")
-            .populate({ path: "assignedArtisan", select: "user" })
+        const conversations = await Conversation.find({
+            $or: [
+                { customer: userId },
+                { artisan: userId }
+            ]
+        })
+            .populate("job", "title category status")
+            .populate("application", "status proposedPrice agreedPrice")
+            .sort({ lastMessageAt: -1 })
             .lean();
-
-        if (!job) {
-            return res.status(404).json({ success: false, message: "Job not found." });
-        }
-
-        // 3. Auth Check
-        const isCustomer = job.customer.toString() === userId.toString();
-        const isArtisan = job.assignedArtisan && job.assignedArtisan.user.toString() === userId.toString();
-
-        if (!isCustomer && !isArtisan) {
-            return res.status(403).json({ success: false, message: "Access denied." });
-        }
-
-        // 4. Fetch Messages linked to this Job
-        // Sort DESCENDING (-1) to get the newest messages for pagination, then skip/limit
-        const messages = await Message.find({ job: jobId })
-            .select("-__v")
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(limit)
-            .lean();
-
-        // 5. Reverse the array in-memory so the client receives them in chronological order (oldest at top, newest at bottom)
-        messages.reverse();
 
         return res.status(200).json({
             success: true,
-            count: messages.length,
+            count: conversations.length,
+            conversations
+        });
+
+    } catch (error) {
+        console.error("Get conversations error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve conversations."
+        });
+    }
+};
+
+
+// Get an existing conversation or create one for an application
+exports.getOrCreateConversation = async (req, res) => {
+    try {
+        const { applicationId } = req.body;
+        const userId = req.user.id;
+
+        if (!applicationId) {
+            return res.status(400).json({
+                success: false,
+                message: "Application ID is required."
+            });
+        }
+        if (!mongoose.Types.ObjectId.isValid(applicationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid application ID."
+            });
+        }
+
+
+        const application = await Application.findById(applicationId)
+            .populate("job", "customer title status");
+
+        if (!application || !application.job) {
+            return res.status(404).json({
+                success: false,
+                message: "Application not found."
+            });
+        }
+
+        const customerId = application.job.customer.toString();
+        const artisanId = application.artisan.toString();
+
+        const isCustomer = customerId === userId.toString();
+        const isArtisan = artisanId === userId.toString();
+
+        if (!isCustomer && !isArtisan) {
+            return res.status(403).json({
+                success: false,
+                message: "You are not authorized to access this conversation."
+            });
+        }
+
+        if (["rejected", "withdrawn"].includes(application.status)) {
+            return res.status(400).json({
+                success: false,
+                message: "This application is no longer active."
+            });
+        }
+
+        // Reuse the conversation created when the application was submitted.
+        // $setOnInsert prevents overwriting an existing conversation.
+        let conversation;
+
+        try {
+            conversation = await Conversation.findOneAndUpdate(
+                { application: application._id },
+                {
+                    $setOnInsert: {
+                        application: application._id,
+                        job: application.job._id,
+                        customer: application.job.customer,
+                        artisan: application.artisan
+                    }
+                },
+                {
+                    new: true,
+                    upsert: true,
+                    setDefaultsOnInsert: true
+                }
+            );
+        } catch (error) {
+            // Handle a possible duplicate-key race using the unique application index.
+            if (error.code !== 11000) {
+                throw error;
+            }
+
+            conversation = await Conversation.findOne({
+                application: application._id
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Conversation retrieved successfully.",
+            conversation
+        });
+
+    } catch (error) {
+        console.error("Get or create conversation error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve conversation."
+        });
+    }
+};
+
+
+// Get messages belonging to one conversation
+exports.getConversationMessages = async (req, res) => {
+    try {
+        const { conversationId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid conversation ID."
+            });
+        }
+        const userId = req.user.id;
+
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(
+            Math.max(parseInt(req.query.limit, 10) || 20, 1),
+            100
+        );
+
+        const skip = (page - 1) * limit;
+
+        const conversation = await Conversation.findById(conversationId)
+            .select("customer artisan");
+
+        if (!conversation) {
+            return res.status(404).json({
+                success: false,
+                message: "Conversation not found."
+            });
+        }
+
+        const isParticipant =
+            conversation.customer.toString() === userId.toString() ||
+            conversation.artisan.toString() === userId.toString();
+
+        if (!isParticipant) {
+            return res.status(403).json({
+                success: false,
+                message: "You are not authorized to view these messages."
+            });
+        }
+
+        const filter = { conversation: conversationId };
+
+        const [messages, totalMessages] = await Promise.all([
+            Message.find(filter)
+                .populate("sender", "fullName role")
+                .sort({ createdAt: 1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+
+            Message.countDocuments(filter)
+        ]);
+
+        return res.status(200).json({
+            success: true,
             page,
+            limit,
+            totalMessages,
+            totalPages: Math.ceil(totalMessages / limit),
             messages
         });
 
     } catch (error) {
-        console.error(`[Chat History Error - Job ${req.params?.jobId}]:`, error);
-        return res.status(500).json({ success: false, message: "Internal server error retrieving chat history." });
+        console.error("Get conversation messages error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve messages."
+        });
     }
 };
 
+
+// Send a message inside a specific conversation
 exports.sendMessage = async (req, res) => {
     try {
-        const { jobId } = req.params;
+        const { conversationId } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid conversation ID."
+            });
+        }
         const { text } = req.body;
         const userId = req.user.id;
 
-        // 1. Check that the message is not empty
-        if (!text || !text.trim()) {
+        if (typeof text !== "string" || !text.trim()) {
             return res.status(400).json({
                 success: false,
                 message: "Message text is required."
             });
         }
 
-        // 2. Find the job
-        const job = await Job.findById(jobId)
-            .select("customer assignedArtisan")
-            .populate({
-                path: "assignedArtisan",
-                select: "user"
-            });
+        const conversation = await Conversation.findById(conversationId);
 
-        if (!job) {
+        if (!conversation) {
             return res.status(404).json({
                 success: false,
-                message: "Job not found."
+                message: "Conversation not found."
             });
         }
 
-        // 3. Identify the customer and assigned artisan
-        const customerId = job.customer.toString();
+        const isCustomer =
+            conversation.customer.toString() === userId.toString();
 
-        const artisanUserId = job.assignedArtisan?.user
-            ? job.assignedArtisan.user.toString()
-            : null;
-
-        // 4. Only the customer or assigned artisan can chat
-        const isCustomer = customerId === userId.toString();
-        const isArtisan = artisanUserId === userId.toString();
+        const isArtisan =
+            conversation.artisan.toString() === userId.toString();
 
         if (!isCustomer && !isArtisan) {
             return res.status(403).json({
                 success: false,
-                message: "You are not allowed to send messages in this chat."
+                message: "You are not authorized to send messages in this conversation."
             });
         }
 
-        // 5. Determine who receives the message
-        const recipientId = isCustomer
-            ? artisanUserId
-            : customerId;
-
-        if (!recipientId) {
+        if (conversation.isClosed) {
             return res.status(400).json({
                 success: false,
-                message: "This job does not have an assigned artisan yet."
+                message: "This conversation is closed."
             });
         }
 
-        // 6. Save the message to MongoDB
+        const recipientId = isCustomer
+            ? conversation.artisan
+            : conversation.customer;
+
         const message = await Message.create({
-            job: jobId,
+            conversation: conversation._id,
+            job: conversation.job,
             sender: userId,
             recipient: recipientId,
+            type: "text",
             text: text.trim()
         });
 
-        // 7. Return the saved message
+        conversation.lastMessage = text.trim();
+        conversation.lastMessageAt = new Date();
+
+        await conversation.save();
+
         return res.status(201).json({
             success: true,
             message: "Message sent successfully.",
@@ -129,11 +283,119 @@ exports.sendMessage = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("[Send Message Error]:", error);
+        console.error("Send message error:", error);
 
         return res.status(500).json({
             success: false,
-            message: "Internal server error while sending message."
+            message: "Failed to send message."
         });
+    }
+};
+
+exports.sendMessage = async (req, res) => {
+    const session = await mongoose.startSession();
+
+    try {
+        const { conversationId } = req.params;
+        const { text } = req.body;
+        const userId = req.user.id;
+
+        // Validate conversation ID
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid conversation ID."
+            });
+        }
+
+        // Validate message text
+        if (typeof text !== "string" || !text.trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "Message text is required."
+            });
+        }
+
+        if (text.trim().length > 5000) {
+            return res.status(400).json({
+                success: false,
+                message: "Message cannot exceed 5000 characters."
+            });
+        }
+
+        let message;
+
+        await session.withTransaction(async () => {
+            const conversation = await Conversation.findById(conversationId)
+                .session(session);
+
+            if (!conversation) {
+                const error = new Error("Conversation not found.");
+                error.statusCode = 404;
+                throw error;
+            }
+
+            const isCustomer =
+                conversation.customer.toString() === userId.toString();
+
+            const isArtisan =
+                conversation.artisan.toString() === userId.toString();
+
+            if (!isCustomer && !isArtisan) {
+                const error = new Error(
+                    "You are not authorized to send messages in this conversation."
+                );
+                error.statusCode = 403;
+                throw error;
+            }
+
+            if (conversation.isClosed) {
+                const error = new Error("This conversation is closed.");
+                error.statusCode = 400;
+                throw error;
+            }
+
+            const recipientId = isCustomer
+                ? conversation.artisan
+                : conversation.customer;
+
+            const [createdMessage] = await Message.create(
+                [{
+                    conversation: conversation._id,
+                    job: conversation.job,
+                    sender: userId,
+                    recipient: recipientId,
+                    type: "text",
+                    text: text.trim()
+                }],
+                { session }
+            );
+
+            conversation.lastMessage = text.trim();
+            conversation.lastMessageAt = createdMessage.createdAt;
+
+            await conversation.save({ session });
+
+            message = createdMessage;
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: "Message sent successfully.",
+            data: message
+        });
+
+    } catch (error) {
+        console.error("Send message error:", error);
+
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.statusCode
+                ? error.message
+                : "Failed to send message."
+        });
+
+    } finally {
+        await session.endSession();
     }
 };

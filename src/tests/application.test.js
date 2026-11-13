@@ -17,6 +17,8 @@ const PlatformWallet = require("../models/PlatformWallet");
 const Escrow = require("../models/Escrow");
 const Transaction = require("../models/Transaction");
 const ArtisanProfile = require("../models/ArtisanProfile");
+const Conversation = require("../models/Conversation");
+const PriceOffer = require("../models/PriceOffer");
 const {reconcileApplicationAcceptance} = require("../services/paymentReconciliationService");
 const generateToken = (id, role) =>
     jwt.sign(
@@ -33,6 +35,7 @@ describe("Application acceptance and escrow integration", () => {
     const jobPrice = 20000;
 
     // Create the customer, artisans, wallet, job, and applications.
+
     const createTestScenario = async (walletBalance = 100000) => {
         customer = await User.create({
             fullName: "Test Customer",
@@ -73,6 +76,7 @@ describe("Application acceptance and escrow integration", () => {
             status: "open"
         });
 
+        // 1. Create the artisan's application.
         const application = await Application.create({
             artisan: artisan._id,
             job: job._id,
@@ -81,6 +85,30 @@ describe("Application acceptance and escrow integration", () => {
             status: "pending"
         });
 
+        // 2. Create the private conversation for this application.
+        const conversation = await Conversation.create({
+            application: application._id,
+            job: job._id,
+            customer: customer._id,
+            artisan: artisan._id
+        });
+
+        // 3. Create the artisan's initial pending price offer.
+        const initialOffer = await PriceOffer.create({
+            application: application._id,
+            conversation: conversation._id,
+            proposedBy: artisan._id,
+            amount: jobPrice,
+            status: "pending"
+        });
+
+        // 4. Link the offer to the application and start negotiation.
+        application.currentOffer = initialOffer._id;
+        application.status = "negotiating";
+
+        await application.save();
+
+        // 5. Create a competing application.
         const competingApplication = await Application.create({
             artisan: secondArtisan._id,
             job: job._id,
@@ -89,7 +117,13 @@ describe("Application acceptance and escrow integration", () => {
             status: "pending"
         });
 
-        return { job, application, competingApplication };
+        return {
+            job,
+            application,
+            competingApplication,
+            conversation,
+            initialOffer
+        };
     };
 
     // --------------------------------------------------
@@ -175,6 +209,89 @@ describe("Application acceptance and escrow integration", () => {
     });
 
     // --------------------------------------------------
+    // TEST: ACCEPTANCE MUST USE THE FINAL NEGOTIATED PRICE
+    // --------------------------------------------------
+
+    describe("Negotiated price acceptance", () => {
+        it("should use the final artisan offer for every financial record", async () => {
+            const { job, application, initialOffer } =
+                await createTestScenario(100000);
+
+            const originalPrice = application.proposedPrice;
+            const finalNegotiatedPrice = 30000;
+
+            // Update the artisan's pending offer to the final negotiated amount.
+            initialOffer.amount = finalNegotiatedPrice;
+            await initialOffer.save();
+
+            const response = await request(app)
+                .patch(`/api/applications/accept/${application._id}`)
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.data.agreedPrice).toBe(finalNegotiatedPrice);
+
+            // Original application price must remain unchanged.
+            const updatedApplication = await Application.findById(
+                application._id
+            );
+
+            expect(updatedApplication.proposedPrice).toBe(originalPrice);
+            expect(updatedApplication.agreedPrice).toBe(finalNegotiatedPrice);
+            expect(updatedApplication.status).toBe("accepted");
+
+            // Job must use the final negotiated price.
+            const updatedJob = await Job.findById(job._id);
+
+            expect(updatedJob.agreedPrice).toBe(finalNegotiatedPrice);
+
+            // Customer wallet must be debited by the final price.
+            const wallet = await Wallet.findOne({
+                user: customer._id
+            });
+
+            expect(wallet.balance).toBe(100000 - finalNegotiatedPrice);
+
+            // Escrow must hold the final negotiated price.
+            const escrow = await Escrow.findOne({
+                job: job._id
+            });
+
+            expect(escrow).not.toBeNull();
+            expect(escrow.amount).toBe(finalNegotiatedPrice);
+            expect(escrow.paymentStatus).toBe("paid");
+            expect(escrow.escrowStatus).toBe("HELD");
+
+            // Platform escrow balance must match.
+            const platformWallet = await PlatformWallet.findOne({
+                key: "main"
+            });
+
+            expect(platformWallet.escrowBalance).toBe(finalNegotiatedPrice);
+
+            // Transaction must record the final negotiated price.
+            const transaction = await Transaction.findOne({
+                job: job._id
+            });
+
+            expect(transaction).not.toBeNull();
+            expect(transaction.amount).toBe(finalNegotiatedPrice);
+            expect(transaction.type).toBe("job_payment_escrow");
+            expect(transaction.status).toBe("successful");
+
+            // The accepted offer must be marked as accepted.
+            const acceptedOffer = await PriceOffer.findById(initialOffer._id);
+
+            expect(acceptedOffer.status).toBe("accepted");
+            expect(acceptedOffer.amount).toBe(finalNegotiatedPrice);
+            expect(acceptedOffer.respondedBy.toString()).toBe(
+                customer._id.toString()
+            );
+        });
+    });
+
+
+    // --------------------------------------------------
     // TEST 2: INSUFFICIENT WALLET BALANCE
     // --------------------------------------------------
 
@@ -225,7 +342,7 @@ describe("Application acceptance and escrow integration", () => {
             );
 
             expect(unchangedJob.status).toBe("open");
-            expect(unchangedApplication.status).toBe("pending");
+            expect(unchangedApplication.status).toBe("negotiating");
         });
     });
 
@@ -267,7 +384,7 @@ describe("Application acceptance and escrow integration", () => {
 
 // Verify the reason for rejection.
             expect(rejectedResponses[0].body.message).toBe(
-                "Application not found or no longer pending."
+                "Application not found or not available for acceptance."
             );
 
             // Customer should only be charged once.
@@ -380,7 +497,7 @@ describe("Application acceptance and escrow integration", () => {
             );
 
             expect(unchangedJob.status).toBe("open");
-            expect(unchangedApplication.status).toBe("pending");
+            expect(unchangedApplication.status).toBe("negotiating");
         });
     });
     describe("Transient transaction retry", () => {
@@ -494,25 +611,21 @@ describe("Application acceptance and escrow integration", () => {
         });
     });
     describe("Application payment status endpoint", () => {
+
         it("should confirm payment when the application has been accepted and escrow is funded", async () => {
-            const {
-                application
-            } = await createTestScenario();
+            const { application } = await createTestScenario();
 
             // Step 1: Accept the application and fund escrow.
             const acceptResponse = await request(app)
                 .patch(`/api/applications/accept/${application._id}`)
                 .set("Authorization", `Bearer ${customerToken}`);
 
-
-            // Confirm that application acceptance succeeded.
             expect(acceptResponse.status).toBe(200);
 
             // Step 2: Check the payment status.
             const response = await request(app)
                 .get(`/api/applications/${application._id}/payment-status`)
                 .set("Authorization", `Bearer ${customerToken}`);
-
 
             // Step 3: Verify the payment status response.
             expect(response.status).toBe(200);
@@ -525,6 +638,7 @@ describe("Application acceptance and escrow integration", () => {
 
             expect(response.body.data.escrowReference).toBeDefined();
         });
+
         it("should reject another customer from viewing the payment status", async () => {
             const { application } = await createTestScenario();
 

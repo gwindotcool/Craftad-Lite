@@ -4,103 +4,118 @@ const Job = require("../models/Job");
 const ArtisanProfile = require("../models/ArtisanProfile");
 
 exports.createReview = async (req, res) => {
+    const userId = req.user.id;
+    const { jobId } = req.params;
+    const { rating, comment } = req.body;
 
-    const userId = req.user._id || req.user.id || req.user.userId;
+    // Validate rating before opening a database transaction.
+    if (rating === undefined || rating === null) {
+        return res.status(400).json({
+            success: false,
+            message: "Rating is required"
+        });
+    }
 
-    // 1. Initialize and start the session at the very top
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    if (
+        typeof rating !== "number" ||
+        !Number.isInteger(rating) ||
+        rating < 1 ||
+        rating > 5
+    ) {
+        return res.status(400).json({
+            success: false,
+            message: "Rating must be an integer between 1 and 5"
+        });
+    }
+
+    // ObjectIds must be valid 24-character hexadecimal strings.
+    if (!/^[0-9a-fA-F]{24}$/.test(jobId)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid job ID"
+        });
+    }
+
+    let session;
 
     try {
-        const { jobId } = req.params;
-        const { rating, comment } = req.body;
+        session = await mongoose.startSession();
+        session.startTransaction();
 
-        // 2. Check rating exists
-        if (!rating) {
-            await session.abortTransaction();
-            return res.status(400).json({
-                success: false,
-                message: "Rating is required"
-            });
-        }
-
-        // 3. Make sure rating is between 1 and 5
-        if (rating < 1 || rating > 5) {
-            await session.abortTransaction();
-            return res.status(400).json({
-                success: false,
-                message: "Rating must be between 1 and 5"
-            });
-        }
-
-        // 4. Find the job
+        // 1. Find the job.
         const job = await Job.findById(jobId).session(session);
 
         if (!job) {
             await session.abortTransaction();
+
             return res.status(404).json({
                 success: false,
                 message: "Job not found"
             });
         }
 
-        // 5. Make sure customer owns the job
-        if (job.customer.toString() !== userId) {
+        // 2. Verify customer ownership.
+        if (job.customer.toString() !== userId.toString()) {
             await session.abortTransaction();
+
             return res.status(403).json({
                 success: false,
                 message: "You are not allowed to review this job"
             });
         }
 
-        // 6. Job must be customer confirmed or paid
+        // 3. Verify that the job has been confirmed or paid.
         if (!["customer_confirmed", "paid"].includes(job.status)) {
             await session.abortTransaction();
+
             return res.status(400).json({
                 success: false,
                 message: "Job must be confirmed before leaving a review"
             });
         }
 
-        // 7. Make sure an artisan was assigned
+        // 4. Verify that an artisan was assigned.
         if (!job.assignedArtisan) {
             await session.abortTransaction();
+
             return res.status(400).json({
                 success: false,
                 message: "No artisan was assigned to this job"
             });
         }
 
-        // 8. Check whether this job already has a review
+        // 5. Prevent duplicate reviews.
         const existingReview = await Review.findOne({
             job: jobId
         }).session(session);
 
         if (existingReview) {
             await session.abortTransaction();
+
             return res.status(400).json({
                 success: false,
                 message: "You have already reviewed this job"
             });
         }
 
-        // 9. Get artisan profile
+        // 6. Find the assigned artisan profile.
         const artisanProfile = await ArtisanProfile.findById(
             job.assignedArtisan
         ).session(session);
 
         if (!artisanProfile) {
             await session.abortTransaction();
+
             return res.status(404).json({
                 success: false,
                 message: "Assigned artisan profile not found"
             });
         }
 
-        // 10. Create review
+        // 7. Create the review.
         const review = await Review.create(
             [{
-                customer:userId,
+                customer: userId,
                 artisan: artisanProfile.user,
                 job: jobId,
                 rating,
@@ -109,7 +124,7 @@ exports.createReview = async (req, res) => {
             { session }
         );
 
-        // 11. Update artisan rating
+        // 8. Update the artisan's average rating.
         const totalRating =
             artisanProfile.ratingAverage * artisanProfile.totalReviews;
 
@@ -117,14 +132,14 @@ exports.createReview = async (req, res) => {
 
         artisanProfile.ratingAverage = Number(
             (
-                (totalRating + Number(rating)) /
+                (totalRating + rating) /
                 artisanProfile.totalReviews
             ).toFixed(2)
         );
 
         await artisanProfile.save({ session });
 
-        // 12. Commit everything atomically
+        // 9. Commit the review and rating update together.
         await session.commitTransaction();
 
         return res.status(201).json({
@@ -134,14 +149,29 @@ exports.createReview = async (req, res) => {
         });
 
     } catch (error) {
-        if (session.inTransaction()) {
+        if (session && session.inTransaction()) {
             await session.abortTransaction();
         }
+
+        // A duplicate-key error can occur if simultaneous requests
+        // attempt to review the same job.
+        if (error.code === 11000) {
+            return res.status(400).json({
+                success: false,
+                message: "You have already reviewed this job"
+            });
+        }
+
+        console.error("Create review error:", error);
+
         return res.status(500).json({
             success: false,
-            message: error.message
+            message: "Internal server error"
         });
+
     } finally {
-        await session.endSession();
+        if (session) {
+            await session.endSession();
+        }
     }
 };

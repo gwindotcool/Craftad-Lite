@@ -4,7 +4,7 @@ exports.createProfile = async (req, res) => {
     try {
         const { skills, yearsOfExperience, bio, serviceAreas, serviceRadiusKm, location } = req.body;
         // Safely extract the ID
-        const userId = req.user._id || req.user.id || req.user.userId;
+        const userId = req.user.id;
 
         if (!userId) throw new Error("Unauthorized: Cannot find user ID in token");
 
@@ -29,7 +29,7 @@ exports.createProfile = async (req, res) => {
 exports.getMyProfile = async (req, res) => {
     try {
         const profile = await ArtisanProfile.findOne({
-            user: req.user.userId
+            user: req.user.id
         });
 
         if (!profile) {
@@ -65,7 +65,7 @@ exports.updateProfile = async (req, res) => {
         } = req.body;
 
         const profile = await ArtisanProfile.findOne({
-            user: req.user.userId
+            user: req.user.id
         });
 
         if (!profile) {

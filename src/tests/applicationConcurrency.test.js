@@ -16,7 +16,8 @@ const Wallet = require("../models/Wallet");
 const PlatformWallet = require("../models/PlatformWallet");
 const Escrow = require("../models/Escrow");
 const Transaction = require("../models/Transaction");
-
+const Conversation = require("../models/Conversation");
+const PriceOffer = require("../models/PriceOffer");
 // --------------------------------------------------
 // 1. TEST CONSTANTS
 // --------------------------------------------------
@@ -120,6 +121,28 @@ describe("Application Concurrency Protection", () => {
             proposedPrice: AGREED_PRICE,
             status: "pending"
         });
+
+// Create the private conversation for this application.
+        const conversation = await Conversation.create({
+            application: applicationA._id,
+            job: job._id,
+            customer: client._id,
+            artisan: artisanA._id
+        });
+
+// Create Artisan A's initial pending price offer.
+        const initialOffer = await PriceOffer.create({
+            application: applicationA._id,
+            conversation: conversation._id,
+            proposedBy: artisanA._id,
+            amount: AGREED_PRICE,
+            status: "pending"
+        });
+
+// Link the offer to the application.
+        applicationA.currentOffer = initialOffer._id;
+        applicationA.status = "negotiating";
+        await applicationA.save();
     });
 
     // --------------------------------------------------

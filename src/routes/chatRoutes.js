@@ -1,12 +1,28 @@
+
 const express = require("express");
 const router = express.Router();
+
 const { protect } = require("../middleware/authMiddleware");
 const chatController = require("../controllers/chatController");
 
 router.use(protect);
 
-// 1. Get chat of logged-in user
-router.get("/:jobId", chatController.getChatHistory);
-router.post("/:jobId", chatController.sendMessage);
+// Get all conversations belonging to the logged-in user
+router.get("/conversations", chatController.getUserConversations);
+
+// Get or create a conversation for an application
+router.post("/conversations", chatController.getOrCreateConversation);
+
+// Get messages in a specific conversation
+router.get(
+    "/conversations/:conversationId/messages",
+    chatController.getConversationMessages
+);
+
+// Send a message in a specific conversation
+router.post(
+    "/conversations/:conversationId/messages",
+    chatController.sendMessage
+);
 
 module.exports = router;

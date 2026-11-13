@@ -4,7 +4,7 @@ const Transaction = require("../models/Transaction"); // You MUST track this
 
 
 exports.fundWallet = async (req, res) => {
-    const userId = req.user._id || req.user.id || req.user.userId;
+    const userId = req.user.id
     const { amount, reference } = req.body;
     const fundAmount = Number(amount);
 
@@ -99,7 +99,7 @@ exports.fundWallet = async (req, res) => {
 
 exports.getMyWallet = async (req, res) => {
 
-    const userId = req.user._id || req.user.id || req.user.userId;
+    const userId = req.user.id
     try {
         let wallet = await Wallet.findOne({
             user: userId
@@ -185,7 +185,7 @@ exports.addWithdrawalBank = async (req, res) => {
     // In production, the frontend passes these after step 1 succeeds
     const { accountName, accountNumber, bankCode } = req.body;
     console.log("🚨 JWT PAYLOAD IN ADD-BANK:", req.user);
-    const userId = req.user._id || req.user.id || req.user.userId;
+    const userId = req.user.id
 
     if (!userId) {
         return res.status(400).json({ success: false, message: "JWT ID missing" });
@@ -264,7 +264,7 @@ exports.requestWithdrawal = async (req, res) => {
     const { amount } = req.body;
 
     // Stop hardcoding req.user.userId!
-    const userId = req.user._id || req.user.id || req.user.userId;
+    const userId = req.user.id
 
     if (!userId) {
         return res.status(401).json({ success: false, message: "Unauthorized" });

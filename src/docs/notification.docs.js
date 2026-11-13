@@ -1,4 +1,3 @@
-```js
 /**
  * @swagger
  * tags:
@@ -182,16 +181,9 @@
  *         _id:
  *           type: string
  *           example: 68c987654321abcdef654321
- *         firstName:
+ *         fullName:
  *           type: string
- *           example: John
- *         lastName:
- *           type: string
- *           example: Doe
- *         profilePicture:
- *           type: string
- *           nullable: true
- *           example: https://example.com/profile.jpg
+ *           example: John Doe
  *
  *     NotificationJob:
  *       type: object
@@ -235,6 +227,7 @@
  *             - JOB_CONFIRMED
  *             - PAYMENT_RELEASED
  *             - REVIEW_SUBMITTED
+ *             - JOB_REJECTED
  *           example: JOB_APPLICATION
  *
  *         title:
@@ -270,4 +263,3 @@
  *           type: string
  *           format: date-time
  */
-```

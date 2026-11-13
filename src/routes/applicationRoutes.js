@@ -12,5 +12,8 @@ router.get("/job/:jobId", protect, authorizeRoles("customer"), applicationContro
 router.patch("/accept/:applicationId", protect, authorizeRoles("customer"),applicationController.acceptApplication);
 router.get("/:applicationId/payment-status", protect, authorizeRoles("customer"), applicationController.getApplicationPaymentStatus);
 router.patch("/:applicationId/reject",protect, authorizeRoles("customer"), applicationController.rejectApplication);
+router.post("/:applicationId/offers", protect, authorizeRoles("customer", "artisan"), applicationController.submitPriceOffer);
+
+router.get("/:applicationId/offers", protect, authorizeRoles("customer", "artisan"), applicationController.getPriceOffers);
 
 module.exports = router;

@@ -6,8 +6,7 @@ const priceOfferSchema = new mongoose.Schema(
         application: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "Application",
-            required: true,
-            index: true
+            required: true
         },
 
         conversation: {

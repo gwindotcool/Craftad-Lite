@@ -125,7 +125,7 @@ exports.login = async (req, res) => {
 
 exports.getProfile = async (req, res) => {
     try {
-        const user = await User.findById(req.user.userId)
+        const user = await User.findById(req.user.id)
             .select("-password")
         if (!user) {
             return res.status(401).json({
@@ -150,7 +150,7 @@ exports.getProfile = async (req, res) => {
 exports.registerFcmToken = async (req, res, next) => {
     try {
         const { token } = req.body;
-        const userId = req.user.userId;
+        const userId = req.user.id;
 
         if (!token) {
             return res.status(400).json({ success: false, message: "FCM Token is required" });
@@ -171,10 +171,18 @@ exports.registerFcmToken = async (req, res, next) => {
 };
 
 // DELETE /api/users/fcm-token
+
 exports.removeFcmToken = async (req, res, next) => {
     try {
         const { token } = req.body;
-        const userId = req.user.userId;
+        const userId = req.user.id;
+
+        if (!token) {
+            return res.status(400).json({
+                success: false,
+                message: "FCM Token is required"
+            });
+        }
 
         await User.findByIdAndUpdate(userId, {
             $pull: { fcmTokens: token },

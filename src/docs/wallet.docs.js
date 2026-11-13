@@ -47,28 +47,53 @@
  *           format: date-time
  *
  *     Transaction:
- *       type: object
- *       properties:
- *         _id:
- *           type: string
- *           example: "68c123456789abcdef123456"
- *         amount:
- *           type: number
- *           example: 5000
- *         type:
- *           type: string
- *           enum: [credit, debit]
- *           example: "credit"
- *         status:
- *           type: string
- *           enum: [pending, successful, failed]
- *           example: "successful"
- *         reference:
- *           type: string
- *           example: "TRX_987654321"
- *         createdAt:
- *           type: string
- *           format: date-time
+ *        type: object
+ *        properties:
+ *          _id:
+ *            type: string
+ *            example: "68c123456789abcdef123456"
+ *          user:
+ *            type: string
+ *            nullable: true
+ *            description: User associated with the transaction, when applicable
+ *            example: "68c123456789abcdef123456"
+ *          job:
+ *            type: string
+ *            nullable: true
+ *            description: Related job, when applicable
+ *            example: "68c123456789abcdef123456"
+ *          amount:
+ *            type: number
+ *            minimum: 0
+ *            example: 5000
+ *          type:
+ *            type: string
+ *            enum:
+ *              - wallet_fund
+ *              - withdrawal
+ *              - job_payment_escrow
+ *              - job_payment_release
+ *              - platform_fee
+ *              - escrow_refund
+ *              - escrow_funded
+ *            example: wallet_fund
+ *          status:
+ *            type: string
+ *            enum: [pending, successful, failed]
+ *            example: successful
+ *          reference:
+ *            type: string
+ *            example: "TXN-USER-001"
+ *          description:
+ *            type: string
+ *            nullable: true
+ *            example: "Customer wallet funding"
+ *          createdAt:
+ *            type: string
+ *            format: date-time
+ *          updatedAt:
+ *            type: string
+ *            format: date-time
  *
  *     FundWalletRequest:
  *       type: object

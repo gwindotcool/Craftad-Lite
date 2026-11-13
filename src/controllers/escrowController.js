@@ -186,7 +186,7 @@ exports.raiseDispute = async (req, res) => {
     session.startTransaction();
 
     try {
-        const clientId = req.user._id || req.user.id || req.user.userId;
+        const clientId = req.user.id
         const escrowId = req.params.id; // Get the specific transaction from URL
         const { reason } = req.body; // Client MUST provide a reason
 
@@ -476,7 +476,7 @@ exports.fundEscrow = async (req, res) => {
 
     try {
         // 1. Get the authenticated customer and requested job.
-        const clientId = req.user._id || req.user.id || req.user.userId;
+        const clientId = req.user.id
         const { jobId } = req.params;
 
         if (!mongoose.isValidObjectId(clientId) || !mongoose.isValidObjectId(jobId)) {

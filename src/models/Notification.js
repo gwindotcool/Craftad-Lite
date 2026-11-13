@@ -22,7 +22,8 @@ const notificationSchema = new mongoose.Schema(
                 "APPLICATION_ACCEPTED",
                 "JOB_STARTED",
                 "JOB_COMPLETED",
-                "JOB_CONFIRMED", // Added to match lifecycle
+                "JOB_CONFIRMED",
+                "JOB_REJECTED",
                 "PAYMENT_RELEASED",
                 "REVIEW_SUBMITTED",
             ],
@@ -62,6 +63,6 @@ const notificationSchema = new mongoose.Schema(
 );
 
 // Compound index for fast queries when filtering user's unread notifications
-notificationSchema.index({ recipient: 1, isRead: 1 });
+notificationSchema.index({ user: 1, isRead: 1 });
 
 module.exports = mongoose.model("Notification", notificationSchema);

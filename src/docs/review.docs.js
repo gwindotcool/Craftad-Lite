@@ -9,7 +9,6 @@
  * @swagger
  * components:
  *   schemas:
- *
  *     Review:
  *       type: object
  *       properties:
@@ -26,7 +25,7 @@
  *           type: string
  *           example: "68c323456789abcdef123456"
  *         rating:
- *           type: number
+ *           type: integer
  *           minimum: 1
  *           maximum: 5
  *           example: 5
@@ -41,7 +40,6 @@
  *           format: date-time
  */
 
-
 /**
  * @swagger
  * /api/reviews/{jobId}:
@@ -52,7 +50,6 @@
  *       - Reviews
  *     security:
  *       - bearerAuth: []
- *
  *     parameters:
  *       - in: path
  *         name: jobId
@@ -61,7 +58,6 @@
  *           type: string
  *         description: The ID of the job being reviewed.
  *         example: "68c323456789abcdef123456"
- *
  *     requestBody:
  *       required: true
  *       content:
@@ -72,14 +68,13 @@
  *               - rating
  *             properties:
  *               rating:
- *                 type: number
+ *                 type: integer
  *                 minimum: 1
  *                 maximum: 5
  *                 example: 5
  *               comment:
  *                 type: string
  *                 example: "Excellent work. The artisan completed the job professionally."
- *
  *     responses:
  *       201:
  *         description: Review created successfully.
@@ -96,9 +91,8 @@
  *                   example: "Review created successfully"
  *                 review:
  *                   $ref: "#/components/schemas/Review"
- *
  *       400:
- *         description: Bad request. The rating is missing or invalid, the job has not been confirmed, no artisan is assigned, or the job has already been reviewed.
+ *         description: Bad request. The job ID is malformed, the rating is missing or invalid, the job has not been confirmed, no artisan is assigned, or the job has already been reviewed.
  *         content:
  *           application/json:
  *             schema:
@@ -109,11 +103,9 @@
  *                   example: false
  *                 message:
  *                   type: string
- *                   example: "Rating is required"
- *
+ *                   example: "Invalid job ID"
  *       401:
  *         description: Unauthorized. Authentication is required.
- *
  *       403:
  *         description: The authenticated customer does not own the job.
  *         content:
@@ -127,7 +119,6 @@
  *                 message:
  *                   type: string
  *                   example: "You are not allowed to review this job"
- *
  *       404:
  *         description: Job or assigned artisan profile not found.
  *         content:
@@ -141,7 +132,6 @@
  *                 message:
  *                   type: string
  *                   example: "Job not found"
- *
  *       500:
  *         description: Internal server error.
  *         content:
