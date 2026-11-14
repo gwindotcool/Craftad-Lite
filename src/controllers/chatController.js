@@ -15,7 +15,9 @@ exports.getUserConversations = async (req, res) => {
             ]
         })
             .populate("job", "title category status")
-            .populate("application", "status proposedPrice agreedPrice")
+            .populate("application", "status proposedPrice agreedPrice currentOffer")
+            .populate("customer", "fullName role")
+            .populate("artisan", "fullName role")
             .sort({ lastMessageAt: -1 })
             .lean();
 
@@ -118,6 +120,20 @@ exports.getOrCreateConversation = async (req, res) => {
             });
         }
 
+        await conversation.populate([
+            { path: "job", select: "title category status" },
+            {
+                path: "application",
+                select: "status proposedPrice agreedPrice currentOffer artisan",
+                populate: {
+                    path: "artisan",
+                    select: "fullName role"
+                }
+            },
+            { path: "customer", select: "fullName role" },
+            { path: "artisan", select: "fullName role" }
+        ]);
+
         return res.status(200).json({
             success: true,
             message: "Conversation retrieved successfully.",
@@ -181,6 +197,7 @@ exports.getConversationMessages = async (req, res) => {
         const [messages, totalMessages] = await Promise.all([
             Message.find(filter)
                 .populate("sender", "fullName role")
+                .populate("priceOffer", "amount status proposedBy")
                 .sort({ createdAt: 1 })
                 .skip(skip)
                 .limit(limit)

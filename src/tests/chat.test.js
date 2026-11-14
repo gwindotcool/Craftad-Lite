@@ -102,6 +102,17 @@ describe("Chat and conversation integration", () => {
 
             expect(response.body.success).toBe(true);
             expect(response.body.conversation).toBeDefined();
+            // The conversation should include populated participant details.
+            expect(response.body.conversation.customer.fullName).toBe("Chat Customer");
+            expect(response.body.conversation.customer.role).toBe("customer");
+
+            expect(response.body.conversation.artisan.fullName).toBe("Chat Artisan");
+            expect(response.body.conversation.artisan.role).toBe("artisan");
+
+            // The application should also include its populated artisan.
+            expect(response.body.conversation.application.artisan.fullName).toBe(
+                "Chat Artisan"
+            );
 
             const savedConversation = await Conversation.findOne({
                 application: application._id
@@ -269,6 +280,11 @@ describe("Chat and conversation integration", () => {
 
             expect(customerResponse.status).toBe(200);
             expect(customerResponse.body.count).toBe(1);
+            const customerConversation = customerResponse.body.conversations[0];
+
+            expect(customerConversation.customer.fullName).toBe("Chat Customer");
+            expect(customerConversation.artisan.fullName).toBe("Chat Artisan");
+            expect(customerConversation.application).toHaveProperty("currentOffer");
 
             const artisanResponse = await request(app)
                 .get("/api/chat/conversations")
@@ -276,6 +292,10 @@ describe("Chat and conversation integration", () => {
 
             expect(artisanResponse.status).toBe(200);
             expect(artisanResponse.body.count).toBe(1);
+            const artisanConversation = artisanResponse.body.conversations[0];
+
+            expect(artisanConversation.customer.fullName).toBe("Chat Customer");
+            expect(artisanConversation.artisan.fullName).toBe("Chat Artisan");
 
             const outsiderResponse = await request(app)
                 .get("/api/chat/conversations")
