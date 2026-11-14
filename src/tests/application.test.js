@@ -206,6 +206,125 @@ describe("Application acceptance and escrow integration", () => {
 
             expect(artisanProfile).not.toBeNull();
         });
+
+        it("should let the artisan accept a customer counteroffer while charging only the customer", async () => {
+            const { job, application, initialOffer } =
+                await createTestScenario(100000);
+
+            const artisanWalletBalance = 50000;
+
+            // Give the artisan a wallet so we can verify it is never charged.
+            await Wallet.create({
+                user: artisan._id,
+                balance: artisanWalletBalance,
+                currency: "NGN"
+            });
+
+            // The artisan's original offer is replaced by the customer's counteroffer.
+            initialOffer.status = "superseded";
+            await initialOffer.save();
+
+            const customerCounteroffer = await PriceOffer.create({
+                application: application._id,
+                conversation: initialOffer.conversation,
+                proposedBy: customer._id,
+                amount: 25000,
+                status: "pending",
+                supersedes: initialOffer._id
+            });
+
+            application.currentOffer = customerCounteroffer._id;
+            await application.save();
+
+            // The artisan, not the customer, accepts the pending counteroffer.
+            const artisanToken = generateToken(artisan._id, "artisan");
+
+            const response = await request(app)
+                .patch(`/api/applications/accept/${application._id}`)
+                .set("Authorization", `Bearer ${artisanToken}`);
+
+            expect(response.status).toBe(200);
+
+            // The customer must pay the agreed amount.
+            const updatedCustomerWallet = await Wallet.findOne({
+                user: customer._id
+            });
+
+            expect(updatedCustomerWallet.balance).toBe(75000);
+
+            // The artisan must not be charged.
+            const updatedArtisanWallet = await Wallet.findOne({
+                user: artisan._id
+            });
+
+            expect(updatedArtisanWallet.balance).toBe(artisanWalletBalance);
+
+            // The accepted offer must record the artisan as the responder.
+            const updatedOffer = await PriceOffer.findById(
+                customerCounteroffer._id
+            );
+
+            expect(updatedOffer.status).toBe("accepted");
+            expect(updatedOffer.proposedBy.toString()).toBe(
+                customer._id.toString()
+            );
+            expect(updatedOffer.respondedBy.toString()).toBe(
+                artisan._id.toString()
+            );
+
+            // The application must use the customer's counteroffer amount.
+            const updatedApplication = await Application.findById(
+                application._id
+            );
+
+            expect(updatedApplication.status).toBe("accepted");
+            expect(updatedApplication.agreedPrice).toBe(25000);
+
+            // The job must be assigned to the artisan.
+            const updatedJob = await Job.findById(job._id);
+
+            expect(updatedJob.status).toBe("assigned");
+            const artisanProfile = await ArtisanProfile.findOne({
+                user: artisan._id
+            });
+
+            expect(artisanProfile).not.toBeNull();
+
+            expect(updatedJob.assignedArtisan.toString()).toBe(
+                artisanProfile._id.toString()
+            );
+            expect(updatedJob.agreedPrice).toBe(25000);
+
+            // Escrow must belong to the customer and artisan.
+            const escrow = await Escrow.findOne({
+                job: job._id
+            });
+
+            expect(escrow).not.toBeNull();
+            expect(escrow.client.toString()).toBe(customer._id.toString());
+            expect(escrow.artisan.toString()).toBe(artisan._id.toString());
+            expect(escrow.amount).toBe(25000);
+            expect(escrow.paymentStatus).toBe("paid");
+            expect(escrow.escrowStatus).toBe("HELD");
+
+            // The financial transaction must debit the customer.
+            const transaction = await Transaction.findOne({
+                job: job._id
+            });
+
+            expect(transaction).not.toBeNull();
+            expect(transaction.user.toString()).toBe(customer._id.toString());
+            expect(transaction.amount).toBe(25000);
+            expect(transaction.type).toBe("job_payment_escrow");
+            expect(transaction.status).toBe("successful");
+
+            // Platform escrow balance must reflect the counteroffer amount.
+            const platformWallet = await PlatformWallet.findOne({
+                key: "main"
+            });
+
+            expect(platformWallet.escrowBalance).toBe(25000);
+        });
     });
 
     // --------------------------------------------------
@@ -452,7 +571,7 @@ describe("Application acceptance and escrow integration", () => {
                 .set("Authorization", `Bearer ${anotherCustomerToken}`);
 
             // The request must be rejected.
-            expect(response.status).toBe(400);
+            expect(response.status).toBe(403);
 
             // Original customer's wallet must remain unchanged.
             const originalWallet = await Wallet.findOne({

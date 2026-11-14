@@ -219,19 +219,20 @@ exports.getMyJobApplication = async (req, res) => {
     }
 };
 
+
 exports.acceptApplication = async (req, res) => {
     let session;
     let stage = "initializing";
 
     let application;
     let job;
-
+    let clientId;
+    const actorId = req.user.id.toString();
     try {
         stage = "starting MongoDB session";
         session = await mongoose.startSession();
 
         const { applicationId } = req.params;
-        const clientId = req.user.id;
 
         stage = "running transaction";
 
@@ -251,6 +252,29 @@ exports.acceptApplication = async (req, res) => {
                 error.statusCode = 404;
                 throw error;
             }
+            // 2. Load the job and identify the actual customer.
+            stage = "validating acceptance participants";
+
+            job = await Job.findById(application.job).session(session);
+
+            if (!job) {
+                const error = new Error("The job associated with this application was not found.");
+                error.statusCode = 404;
+                throw error;
+            }
+
+            clientId = job.customer.toString();
+
+            const artisanId = application.artisan.toString();
+
+            const isCustomer = actorId === clientId;
+            const isArtisan = actorId === artisanId;
+
+            if (!isCustomer && !isArtisan) {
+                const error = new Error("You are not authorized to accept this application.");
+                error.statusCode = 403;
+                throw error;
+            }
 
             // 2. Load the current pending offer.
             stage = "validating final price offer";
@@ -263,16 +287,20 @@ exports.acceptApplication = async (req, res) => {
                 throw error;
             }
 
+            const expectedProposerId = isCustomer
+                ? application.artisan
+                : job.customer;
+
             const finalOffer = await PriceOffer.findOne({
                 _id: application.currentOffer,
                 application: application._id,
                 status: "pending",
-                proposedBy: application.artisan
+                proposedBy: expectedProposerId
             }).session(session);
 
             if (!finalOffer) {
                 const error = new Error(
-                    "The current artisan offer is no longer available for acceptance."
+                    "The current offer is no longer available for acceptance."
                 );
                 error.statusCode = 409;
                 throw error;
@@ -434,18 +462,18 @@ exports.acceptApplication = async (req, res) => {
                 {
                     _id: finalOffer._id,
                     application: application._id,
-                    status: "pending",
-                    proposedBy: application.artisan
+                    status: "pending"
                 },
                 {
                     $set: {
                         status: "accepted",
-                        respondedBy: clientId,
+                        respondedBy: actorId,
                         respondedAt: new Date()
                     }
                 },
                 { session }
             );
+
 
             if (acceptedOffer.modifiedCount !== 1) {
                 const error = new Error(
@@ -483,12 +511,20 @@ exports.acceptApplication = async (req, res) => {
         stage = "sending notification";
 
         try {
+            const acceptedByCustomer = actorId === clientId;
+
             await createNotification({
-                user: application.artisan,
-                sender: clientId,
+                user: acceptedByCustomer
+                    ? application.artisan
+                    : clientId,
+                sender: actorId,
                 type: "APPLICATION_ACCEPTED",
-                title: "You Got the Job!",
-                message: `Your application for '${job.title}' was accepted. The funds are locked in escrow. You can now start the job.`,
+                title: acceptedByCustomer
+                    ? "You Got the Job!"
+                    : "Your Counteroffer Was Accepted!",
+                message: acceptedByCustomer
+                    ? `Your application for '${job.title}' was accepted. The funds are locked in escrow. You can now start the job.`
+                    : `The artisan accepted your counteroffer for '${job.title}'. The agreed amount has been secured in escrow.`,
                 job: job._id
             });
         } catch (notificationError) {
@@ -529,7 +565,7 @@ exports.acceptApplication = async (req, res) => {
             try {
                 const reconciliation = await reconcileApplicationAcceptance({
                     applicationId: req.params.applicationId,
-                    clientId: req.user.id
+                    clientId
                 });
 
                 if (reconciliation.status === "confirmed") {
