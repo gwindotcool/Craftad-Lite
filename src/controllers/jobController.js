@@ -9,25 +9,58 @@ const Transaction = require("../models/Transaction");
 const Escrow = require("../models/Escrow");
 const crypto = require("crypto"); // FIXED: Needed for reference generation
 const redis = require("../config/redis");
+const { uploadJobMedia, deleteJobMedia } = require("../services/jobMediaService");
 
 
 exports.createJob = async (req, res) => {
+    let uploadedMedia = [];
+
     try {
         const { title, description, category, budget, location } = req.body;
-        const customerId = req.user.id; // FIXED: Standardized auth
+        const customerId = req.user.id;
 
-        if (!title || !description || !category || !budget || !location) {
-            return res.status(400).json({ success: false, message: "All job fields are required" });
+        if (!title || !description || !category || !location) {
+            return res.status(400).json({
+                success: false,
+                message: "Title, description, category, and location are required."
+            });
         }
 
-        const allowedCategories = ["electrician", "plumber", "carpenter", "mechanic", "welder", "painter", "cleaner"];
+        const allowedCategories = [
+            "electrician",
+            "plumber",
+            "carpenter",
+            "mechanic",
+            "welder",
+            "painter",
+            "cleaner"
+        ];
 
         if (!allowedCategories.includes(category)) {
-            return res.status(400).json({ success: false, message: "Invalid job category" });
+            return res.status(400).json({
+                success: false,
+                message: "Invalid job category."
+            });
         }
 
-        if (Number(budget) <= 0) {
-            return res.status(400).json({ success: false, message: "Budget must be greater than 0" });
+        let customerBudget = null;
+
+        if (budget !== undefined && budget !== null && budget !== "") {
+            customerBudget = Number(budget);
+
+            if (
+                !Number.isFinite(customerBudget) ||
+                customerBudget < 5000
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Budget must be a valid amount of at least ₦5,000."
+                });
+            }
+        }
+
+        if (req.files?.length) {
+            uploadedMedia = await uploadJobMedia(req.files);
         }
 
         const job = await Job.create({
@@ -35,14 +68,34 @@ exports.createJob = async (req, res) => {
             title,
             description,
             category,
-            budget: Number(budget),
-            location
+            budget: customerBudget,
+            location,
+            media: uploadedMedia
         });
 
-        return res.status(201).json({ success: true, message: "Job created successfully", job });
+        return res.status(201).json({
+            success: true,
+            message: "Job created successfully.",
+            job
+        });
 
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        if (uploadedMedia.length) {
+            try {
+                await deleteJobMedia(uploadedMedia);
+            } catch (cleanupError) {
+                console.error("Failed to clean up uploaded job media:", cleanupError);
+            }
+        }
+
+        console.error("Job creation error:", error);
+
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.statusCode
+                ? error.message
+                : "Unable to create job. Please try again."
+        });
     }
 };
 

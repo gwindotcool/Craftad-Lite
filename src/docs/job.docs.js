@@ -53,7 +53,7 @@
  *           type: number
  *           nullable: true
  *           minimum: 5000
- *           description: Customer's budget guidance. The model permits null, although job creation currently requires a positive budget.
+ *           description: Optional customer budget guidance in NGN. If provided, it must be at least 5000.
  *           example: 25000
  *         agreedPrice:
  *           type: number
@@ -166,7 +166,7 @@
  *
  *     CreateJobRequest:
  *       type: object
- *       required: [title, description, category, budget, location]
+ *       required: [title, description, category, location]
  *       properties:
  *         title:
  *           type: string
@@ -179,12 +179,20 @@
  *           enum: [electrician, plumber, carpenter, mechanic, welder, painter, cleaner]
  *         budget:
  *           type: number
- *           minimum: 1
- *           description: Must be greater than zero. The Job model additionally enforces a minimum of 5000; values below that may currently result in a server error.
+ *           minimum: 5000
+ *           nullable: true
+ *           description: Optional customer budget guidance in NGN. If provided, it must be at least 5000.
  *           example: 25000
  *         location:
  *           type: string
  *           example: Ibadan
+ *         media:
+ *           type: array
+ *           maxItems: 5
+ *           description: Optional job photos or videos. Maximum 5 files, 50 MB per file.
+ *           items:
+ *             type: string
+ *             format: binary
  *
  *     ApplyForJobRequest:
  *       type: object
@@ -249,16 +257,20 @@
  * /api/job/create-job:
  *   post:
  *     summary: Create a new job
- *     description: Creates a job for the authenticated customer. A positive budget is required by the controller.
+ *     description: Creates a job for the authenticated customer. Budget and media uploads are optional. Upload media using the media field.
  *     tags: [Jobs]
  *     security:
  *       - bearerAuth: []
  *     requestBody:
  *       required: true
  *       content:
- *         application/json:
+ *         multipart/form-data:
  *           schema:
  *             $ref: '#/components/schemas/CreateJobRequest'
+ *           encoding:
+ *             media:
+ *               style: form
+ *               explode: true
  *     responses:
  *       201:
  *         description: Job created successfully
@@ -267,7 +279,7 @@
  *             schema:
  *               $ref: '#/components/schemas/JobResponse'
  *       400:
- *         description: Required fields missing, invalid category, or budget not greater than zero
+ *         description: Required fields missing, invalid category or budget, unsupported media type, or upload limit exceeded
  *         content:
  *           application/json:
  *             schema:
@@ -277,7 +289,7 @@
  *       403:
  *         description: Customer role required
  *       500:
- *         description: Database or model validation error
+ *         description: Job creation or media upload failed
  *
  * /api/job/my-jobs:
  *   get:
