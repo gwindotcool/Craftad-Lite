@@ -185,6 +185,40 @@ exports.getJobApplications = async (req, res) => {
 };
 
 
+exports.getMyJobApplication = async (req, res) => {
+    try {
+        const { jobId } = req.params;
+        const artisanId = req.user.id;
+
+        if (!mongoose.Types.ObjectId.isValid(jobId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid job ID."
+            });
+        }
+
+        const application = await Application.findOne({
+            job: jobId,
+            artisan: artisanId
+        })
+            .populate("artisan", "fullName role")
+            .lean();
+
+        return res.status(200).json({
+            success: true,
+            application
+        });
+
+    } catch (error) {
+        console.error(`[Get My Application Error - Job ${req.params?.jobId}]:`, error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not retrieve your application."
+        });
+    }
+};
+
 exports.acceptApplication = async (req, res) => {
     let session;
     let stage = "initializing";
