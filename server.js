@@ -8,14 +8,16 @@ const socketAuth = require('./src/middleware/socketAuth');
 const registerChatHandlers = require('./src/sockets/chatSocket');
 
 const server = http.createServer(app);
-
-// Initialize Socket.IO instance
+// Make Socket.IO available to Express controllers through req.app.get("io")
 const io = new Server(server, {
     cors: {
         origin: process.env.CLIENT_URL || '*',
         methods: ['GET', 'POST'],
     },
 });
+
+app.set("io", io);
+
 
 // Apply JWT authentication to Socket.IO connections
 io.use(socketAuth);

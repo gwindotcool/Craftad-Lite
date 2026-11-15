@@ -219,17 +219,73 @@ exports.getConversationMessages = async (req, res) => {
 
 // Mark only incoming messages as read.
 // Messages sent by the logged-in user are not affected.
-        await Message.updateMany(
-            {
-                conversation: conversationId,
-                recipient: userId,
-                isRead: false
-            },
-            {
-                $set: { isRead: true }
-            }
-        );
 
+        // Find only incoming unread messages in this conversation.
+        const unreadMessages = await Message.find({
+            conversation: conversationId,
+            recipient: userId,
+            isRead: false
+        })
+            .select("_id sender")
+            .lean();
+
+        if (unreadMessages.length > 0) {
+            // Atomically mark each message as read.
+            // Only messages this request actually changes are included in receipts.
+            const updatedMessages = await Promise.all(
+                unreadMessages.map((message) =>
+                    Message.findOneAndUpdate(
+                        {
+                            _id: message._id,
+                            conversation: conversationId,
+                            recipient: userId,
+                            isRead: false
+                        },
+                        {
+                            $set: { isRead: true }
+                        },
+                        {
+                            new: true
+                        }
+                    )
+                        .select("_id sender")
+                        .lean()
+                )
+            );
+
+            const messagesActuallyMarkedRead = updatedMessages.filter(Boolean);
+
+            if (messagesActuallyMarkedRead.length > 0) {
+                const io = req.app.get("io");
+
+                if (io) {
+                    const messagesBySender = new Map();
+
+                    for (const message of messagesActuallyMarkedRead) {
+                        const senderId = message.sender.toString();
+
+                        if (!messagesBySender.has(senderId)) {
+                            messagesBySender.set(senderId, []);
+                        }
+
+                        messagesBySender.get(senderId).push(
+                            message._id.toString()
+                        );
+                    }
+
+                    const readAt = new Date();
+
+                    for (const [senderId, senderMessageIds] of messagesBySender) {
+                        io.to(`user:${senderId}`).emit("messages_read", {
+                            conversationId: conversationId.toString(),
+                            messageIds: senderMessageIds,
+                            readBy: userId.toString(),
+                            readAt
+                        });
+                    }
+                }
+            }
+        }
         const filter = { conversation: conversationId };
 
 

@@ -305,7 +305,123 @@ describe("Chat and conversation integration", () => {
             expect(outsiderResponse.body.count).toBe(0);
         });
     });
+    describe("Get conversation messages", () => {
+        it("should mark incoming messages as read and notify their original sender", async () => {
+            await createConversation();
 
+            const incomingMessageOne = await Message.create({
+                conversation: conversation._id,
+                job: job._id,
+                sender: artisan._id,
+                recipient: customer._id,
+                text: "First message from artisan.",
+                isRead: false
+            });
+
+            const incomingMessageTwo = await Message.create({
+                conversation: conversation._id,
+                job: job._id,
+                sender: artisan._id,
+                recipient: customer._id,
+                text: "Second message from artisan.",
+                isRead: false
+            });
+
+            const outgoingMessage = await Message.create({
+                conversation: conversation._id,
+                job: job._id,
+                sender: customer._id,
+                recipient: artisan._id,
+                text: "Reply from customer.",
+                isRead: false
+            });
+
+            // Mock Socket.IO so we can verify the read receipt.
+            const previousIo = app.get("io");
+            const emit = jest.fn();
+            const to = jest.fn(() => ({ emit }));
+
+            app.set("io", { to });
+
+            try {
+                const response = await request(app)
+                    .get(
+                        `/api/chat/conversations/${conversation._id}/messages`
+                    )
+                    .set("Authorization", `Bearer ${customerToken}`);
+
+                expect(response.status).toBe(200);
+                expect(response.body.success).toBe(true);
+                expect(response.body.messages).toHaveLength(3);
+
+                // Incoming messages should now be read.
+                const savedIncomingOne = await Message.findById(
+                    incomingMessageOne._id
+                );
+
+                const savedIncomingTwo = await Message.findById(
+                    incomingMessageTwo._id
+                );
+
+                expect(savedIncomingOne.isRead).toBe(true);
+                expect(savedIncomingTwo.isRead).toBe(true);
+
+                // The customer's own message must remain unchanged.
+                const savedOutgoing = await Message.findById(
+                    outgoingMessage._id
+                );
+
+                expect(savedOutgoing.isRead).toBe(false);
+
+                // The original sender should receive the read receipt privately.
+                expect(to).toHaveBeenCalledWith(
+                    `user:${artisan._id.toString()}`
+                );
+
+                expect(emit).toHaveBeenCalledWith(
+                    "messages_read",
+                    expect.objectContaining({
+                        conversationId: conversation._id.toString(),
+                        messageIds: expect.arrayContaining([
+                            incomingMessageOne._id.toString(),
+                            incomingMessageTwo._id.toString()
+                        ]),
+                        readBy: customer._id.toString(),
+                        readAt: expect.any(Date)
+                    })
+                );
+            } finally {
+                app.set("io", previousIo || null);
+            }
+        });
+
+        it("should not mark messages as read when an outsider requests the conversation", async () => {
+            await createConversation();
+
+            const incomingMessage = await Message.create({
+                conversation: conversation._id,
+                job: job._id,
+                sender: artisan._id,
+                recipient: customer._id,
+                text: "Private conversation message.",
+                isRead: false
+            });
+
+            const response = await request(app)
+                .get(
+                    `/api/chat/conversations/${conversation._id}/messages`
+                )
+                .set("Authorization", `Bearer ${outsiderToken}`);
+
+            expect(response.status).toBe(403);
+
+            const savedMessage = await Message.findById(
+                incomingMessage._id
+            );
+
+            expect(savedMessage.isRead).toBe(false);
+        });
+    });
     describe("Unread message count", () => {
         it("should count incoming unread messages for the logged-in user", async () => {
             await createConversation();

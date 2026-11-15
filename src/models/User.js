@@ -42,6 +42,10 @@ const userSchema = new mongoose.Schema(
             default: function() {
                 return this.role !== 'artisan'; // Customers are auto-verified, artisans start unverified
             }
+        },
+        lastSeen: {
+            type: Date,
+            default: null
         }
     },
 

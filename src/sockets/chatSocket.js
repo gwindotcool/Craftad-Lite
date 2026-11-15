@@ -1,10 +1,12 @@
 const Message = require("../models/Message");
 const Job = require("../models/Job");
+const presenceManager = require("./presenceManager");
 
 module.exports = (io, socket) => {
     const userId = socket.user.userId;
 
     socket.join(`user:${userId}`);
+    presenceManager.registerSocket(io, socket);
 
     // 1. Join job Room
     socket.on("join_job", async ({ jobId }) => {
@@ -136,8 +138,35 @@ module.exports = (io, socket) => {
     socket.on("leave_job", ({ jobId }) => {
         socket.leave(`job:${jobId}`);
     });
+// Subscribe to presence updates for a conversation.
+// The presence manager verifies conversation membership first.
+    socket.on("subscribe_conversation_presence", async ({ conversationId } = {}) => {
+        try {
+            await presenceManager.subscribeToConversation(
+                io,
+                socket,
+                conversationId
+            );
+        } catch (error) {
+            console.error("Presence subscription error:", error.message);
 
-    socket.on("disconnect", (reason) => {
+            socket.emit("presence_error", {
+                message: "Unable to subscribe to conversation presence",
+            });
+        }
+    });
+
+// Stop receiving presence updates for a conversation.
+    socket.on("unsubscribe_conversation_presence", ({ conversationId } = {}) => {
+        presenceManager.unsubscribeFromConversation(socket, conversationId);
+    });
+    socket.on("disconnect", async (reason) => {
         console.log(`Socket disconnected: User ${userId} (${reason})`);
+
+        try {
+            await presenceManager.handleDisconnect(io, socket);
+        } catch (error) {
+            console.error("Presence disconnect error:", error.message);
+        }
     });
 };
