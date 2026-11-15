@@ -306,6 +306,49 @@ describe("Chat and conversation integration", () => {
         });
     });
 
+    describe("Unread message count", () => {
+        it("should count incoming unread messages for the logged-in user", async () => {
+            await createConversation();
+
+            await request(app)
+                .post(`/api/chat/conversations/${conversation._id}/messages`)
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .send({ text: "A message for the customer." });
+
+            const customerResponse = await request(app)
+                .get("/api/chat/unread-count")
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(customerResponse.status).toBe(200);
+            expect(customerResponse.body.unreadCount).toBe(1);
+
+            const artisanResponse = await request(app)
+                .get("/api/chat/unread-count")
+                .set("Authorization", `Bearer ${artisanToken}`);
+
+            expect(artisanResponse.status).toBe(200);
+            expect(artisanResponse.body.unreadCount).toBe(0);
+        });
+
+        it("should not count messages sent by the logged-in user as unread", async () => {
+            await createConversation();
+
+            const sendResponse = await request(app)
+                .post(`/api/chat/conversations/${conversation._id}/messages`)
+                .set("Authorization", `Bearer ${customerToken}`)
+                .send({ text: "Hello, this is my own message." });
+
+            expect(sendResponse.status).toBe(201);
+
+            const unreadResponse = await request(app)
+                .get("/api/chat/unread-count")
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(unreadResponse.status).toBe(200);
+            expect(unreadResponse.body.unreadCount).toBe(0);
+        });
+    });
+
     describe("Conversation messages", () => {
         it("should allow the artisan to send a message before job assignment", async () => {
             await createConversation();

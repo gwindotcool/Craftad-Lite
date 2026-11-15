@@ -147,8 +147,8 @@ describe("Price offer negotiation integration", () => {
                 conversation._id
             );
 
-            expect(updatedConversation.lastMessage.toString()).toBe(
-                savedMessage._id.toString()
+            expect(updatedConversation.lastMessage).toBe(
+                savedMessage.text
             );
         });
 

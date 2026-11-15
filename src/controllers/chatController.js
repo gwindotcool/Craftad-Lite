@@ -37,6 +37,30 @@ exports.getUserConversations = async (req, res) => {
     }
 };
 
+// Get the total number of unread messages for the logged-in user
+exports.getUnreadCount = async (req, res) => {
+    try {
+        const userId = req.user.id;
+
+        const unreadCount = await Message.countDocuments({
+            recipient: userId,
+            isRead: false
+        });
+
+        return res.status(200).json({
+            success: true,
+            unreadCount
+        });
+    } catch (error) {
+        console.error("Get unread message count error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve unread message count."
+        });
+    }
+};
+
 
 // Get an existing conversation or create one for an application
 exports.getOrCreateConversation = async (req, res) => {
@@ -185,6 +209,7 @@ exports.getConversationMessages = async (req, res) => {
             conversation.customer.toString() === userId.toString() ||
             conversation.artisan.toString() === userId.toString();
 
+
         if (!isParticipant) {
             return res.status(403).json({
                 success: false,
@@ -192,7 +217,21 @@ exports.getConversationMessages = async (req, res) => {
             });
         }
 
+// Mark only incoming messages as read.
+// Messages sent by the logged-in user are not affected.
+        await Message.updateMany(
+            {
+                conversation: conversationId,
+                recipient: userId,
+                isRead: false
+            },
+            {
+                $set: { isRead: true }
+            }
+        );
+
         const filter = { conversation: conversationId };
+
 
         const [messages, totalMessages] = await Promise.all([
             Message.find(filter)

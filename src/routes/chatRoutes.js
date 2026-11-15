@@ -7,6 +7,9 @@ const chatController = require("../controllers/chatController");
 
 router.use(protect);
 
+// Get unread message count for the logged-in user
+router.get("/unread-count", chatController.getUnreadCount);
+
 // Get all conversations belonging to the logged-in user
 router.get("/conversations", chatController.getUserConversations);
 
@@ -14,15 +17,13 @@ router.get("/conversations", chatController.getUserConversations);
 router.post("/conversations", chatController.getOrCreateConversation);
 
 // Get messages in a specific conversation
-router.get(
-    "/conversations/:conversationId/messages",
-    chatController.getConversationMessages
-);
+router.get("/conversations/:conversationId/messages", chatController.getConversationMessages);
 
 // Send a message in a specific conversation
-router.post(
-    "/conversations/:conversationId/messages",
-    chatController.sendMessage
-);
+router.post("/conversations/:conversationId/messages", chatController.sendMessage);
+
+
+
+
 
 module.exports = router;

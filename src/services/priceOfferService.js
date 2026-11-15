@@ -219,7 +219,7 @@ const submitOffer = async ({
             );
 
 // Update the conversation preview.
-            conversation.lastMessage = offerMessage._id;
+            conversation.lastMessage = offerMessage.text;
             conversation.lastMessageAt = offerMessage.createdAt;
 
             await conversation.save({ session });
