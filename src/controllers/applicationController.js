@@ -173,7 +173,15 @@ exports.getJobApplications = async (req, res) => {
         }
 
         const applications = await Application.find({ job: jobId })
-            .populate("artisan", "fullName email")
+            .populate("artisan", "fullName email role")
+            .populate({
+                path: "currentOffer",
+                select: "amount status proposedBy createdAt",
+                populate: {
+                    path: "proposedBy",
+                    select: "fullName role"
+                }
+            })
             .lean();
 
         return res.status(200).json({ success: true, count: applications.length, applications });

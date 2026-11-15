@@ -60,13 +60,20 @@ app.use(cors({
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// 4. RATE LIMITING (Syntax fixed)
+// 4. RATE LIMITING
 const globalLimiter = rateLimit({
     max: 100,
     windowMs: 15 * 60 * 1000,
-    message: { success: false, error: 'Too many requests from this IP, please try again in 15 minutes.' }
+    message: {
+        success: false,
+        error: 'Too many requests from this IP, please try again in 15 minutes.'
+    }
 });
-app.use('/api', globalLimiter);
+
+// Apply the global limiter only in production.
+if (process.env.NODE_ENV === 'production') {
+    app.use('/api', globalLimiter);
+}
 
 const authLimiter = rateLimit({
     max: 5,

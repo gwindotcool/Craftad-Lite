@@ -9,9 +9,9 @@ const Escrow = require("../models/Escrow");
 const Transaction = require("../models/Transaction");
 
 const reconcileApplicationAcceptance = async ({
-                                                  applicationId,
-                                                  clientId
-                                              }) => {
+         applicationId,
+         clientId
+    }) => {
     if (
         !mongoose.isValidObjectId(applicationId) ||
         !mongoose.isValidObjectId(clientId)
@@ -74,17 +74,39 @@ const reconcileApplicationAcceptance = async ({
         const toId = (value) => value?.toString();
         const money = (value) => Math.round(Number(value || 0));
 
-        if (toId(finalOffer.proposedBy) !== toId(application.artisan)) {
+        // The customer must always be the owner of the job.
+        const job = await Job.findOne({
+            _id: application.job,
+            customer: clientId
+        })
+            .read("primary")
+            .lean();
+
+        if (!job) {
             return {
                 status: "unresolved",
-                reason: "Price offer proposer does not match the application artisan."
+                reason: "Job not found or customer mismatch."
             };
         }
 
-        if (toId(finalOffer.respondedBy) !== toId(clientId)) {
+// Reconciliation must confirm artisan acceptance of a customer counteroffer.
+        const proposerId = toId(finalOffer.proposedBy);
+        const responderId = toId(finalOffer.respondedBy);
+        const customerId = toId(job.customer);
+        const artisanId = toId(application.artisan);
+
+        const validCustomerAccept =
+            proposerId === artisanId &&
+            responderId === customerId;
+
+        const validArtisanAccept =
+            proposerId === customerId &&
+            responderId === artisanId;
+
+        if (!validCustomerAccept && !validArtisanAccept) {
             return {
                 status: "unresolved",
-                reason: "Price offer was not accepted by this customer."
+                reason: "Final offer proposer and accepter are not valid opposing participants."
             };
         }
 
@@ -98,14 +120,7 @@ const reconcileApplicationAcceptance = async ({
         }
 
         // 3. Read the job, artisan profile, and escrow.
-        const [job, artisanProfile, escrow] = await Promise.all([
-            Job.findOne({
-                _id: application.job,
-                customer: clientId
-            })
-                .read("primary")
-                .lean(),
-
+        const [artisanProfile, escrow] = await Promise.all([
             ArtisanProfile.findOne({
                 user: application.artisan
             })
@@ -118,13 +133,6 @@ const reconcileApplicationAcceptance = async ({
                 .read("primary")
                 .lean()
         ]);
-
-        if (!job) {
-            return {
-                status: "unresolved",
-                reason: "Job not found or customer mismatch."
-            };
-        }
 
         if (!artisanProfile) {
             return {

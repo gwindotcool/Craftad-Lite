@@ -324,6 +324,13 @@ describe("Application acceptance and escrow integration", () => {
             });
 
             expect(platformWallet.escrowBalance).toBe(25000);
+            // Reconciliation must also confirm an artisan-accepted customer counteroffer.
+            const reconciliation = await reconcileApplicationAcceptance({
+                applicationId: application._id,
+                clientId: customer._id
+            });
+
+            expect(reconciliation.status).toBe("confirmed");
         });
     });
 
