@@ -14,13 +14,20 @@ const Job = require("../models/Job");
 const Application = require("../models/Application");
 const Conversation = require("../models/Conversation");
 const Message = require("../models/Message");
+const {uploadChatAttachments, deleteChatMedia, generateChatMediaUrl} = require("../services/chatMediaService")
 
 const generateToken = (id, role) =>
     jwt.sign(
         { _id: id, id, userId: id, role },
         process.env.JWT_SECRET
     );
-
+jest.mock("../services/chatMediaService", () => ({
+    uploadChatAttachments: jest.fn(),
+    deleteChatMedia: jest.fn().mockResolvedValue(undefined),
+    generateChatMediaUrl: jest.fn(
+        (media) => `https://test-cloudinary.example/${media.publicId}`
+    )
+}));
 describe("Chat and conversation integration", () => {
     let customer;
     let artisan;
@@ -93,6 +100,15 @@ describe("Chat and conversation integration", () => {
     };
 
     beforeEach(async () => {
+        jest.clearAllMocks();
+        uploadChatAttachments.mockResolvedValue([]);
+        deleteChatMedia.mockResolvedValue(undefined);
+
+        generateChatMediaUrl.mockImplementation(
+            (media) =>
+                `https://test-cloudinary.example/${media.publicId}`
+        );
+
         await createScenario();
     });
 
@@ -645,6 +661,226 @@ describe("Chat and conversation integration", () => {
             expect(updatedConversation.lastMessage).toBe("");
         });
 
+
+    });
+
+    describe("Chat media messages", () => {
+        const imageBuffer = Buffer.from([
+            0xff, 0xd8, 0xff, 0xe0,
+            0x00, 0x10, 0x4a, 0x46,
+            0x49, 0x46, 0x00, 0x01
+        ]);
+
+        const videoBuffer = Buffer.from([
+            0x00, 0x00, 0x00, 0x18,
+            0x66, 0x74, 0x79, 0x70,
+            0x69, 0x73, 0x6f, 0x6d,
+            0x00, 0x00, 0x00, 0x00
+        ]);
+
+        const imageMetadata = {
+            publicId: "craftad/chat/test-image",
+            resourceType: "image",
+            format: "jpg",
+            mimeType: "image/jpeg",
+            size: imageBuffer.length,
+            originalName: "test-image.jpg"
+        };
+
+        beforeEach(async () => {
+            await createConversation();
+        });
+
+        it("should allow a conversation participant to upload an image", async () => {
+            uploadChatAttachments.mockResolvedValue([imageMetadata]);
+
+            const response = await request(app)
+                .post(`/api/chat/conversations/${conversation._id}/media`)
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .field("text", "Here is the image.")
+                .attach("media", imageBuffer, {
+                    filename: "test-image.jpg",
+                    contentType: "image/jpeg"
+                });
+
+            expect(response.status).toBe(201);
+            expect(response.body.success).toBe(true);
+
+            expect(uploadChatAttachments).toHaveBeenCalledTimes(1);
+
+            const savedMessage = await Message.findOne({
+                conversation: conversation._id,
+                type: "media"
+            });
+
+            expect(savedMessage).not.toBeNull();
+            expect(savedMessage.sender.toString()).toBe(
+                artisan._id.toString()
+            );
+            expect(savedMessage.recipient.toString()).toBe(
+                customer._id.toString()
+            );
+            expect(savedMessage.text).toBe("Here is the image.");
+
+            expect(savedMessage.media).toHaveLength(1);
+            expect(savedMessage.media[0].publicId).toBe(
+                imageMetadata.publicId
+            );
+
+            expect(response.body.data.media[0].url).toBe(
+                `https://test-cloudinary.example/${imageMetadata.publicId}`
+            );
+
+            const updatedConversation = await Conversation.findById(
+                conversation._id
+            );
+
+            expect(updatedConversation.lastMessage).toBe(
+                "Here is the image."
+            );
+        });
+
+        it("should reject media uploads from users outside the conversation", async () => {
+            const response = await request(app)
+                .post(`/api/chat/conversations/${conversation._id}/media`)
+                .set("Authorization", `Bearer ${outsiderToken}`)
+                .attach("media", imageBuffer, {
+                    filename: "test-image.jpg",
+                    contentType: "image/jpeg"
+                });
+
+            expect(response.status).toBe(403);
+            expect(uploadChatAttachments).not.toHaveBeenCalled();
+        });
+
+        it("should reject files whose binary content does not match their MIME type", async () => {
+            const invalidBuffer = Buffer.from(
+                "This is not actually a JPEG image."
+            );
+
+            const response = await request(app)
+                .post(`/api/chat/conversations/${conversation._id}/media`)
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .attach("media", invalidBuffer, {
+                    filename: "fake-image.jpg",
+                    contentType: "image/jpeg"
+                });
+
+            expect(response.status).toBe(400);
+            expect(uploadChatAttachments).not.toHaveBeenCalled();
+        });
+
+        it("should return media URLs only to authorized conversation participants", async () => {
+            await Message.create({
+                conversation: conversation._id,
+                job: job._id,
+                sender: artisan._id,
+                recipient: customer._id,
+                type: "media",
+                text: "Private image",
+                media: [imageMetadata]
+            });
+
+            generateChatMediaUrl.mockClear();
+
+            const customerResponse = await request(app)
+                .get(`/api/chat/conversations/${conversation._id}/messages`)
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(customerResponse.status).toBe(200);
+
+            const mediaMessage = customerResponse.body.messages.find(
+                (message) => message.type === "media"
+            );
+
+            expect(mediaMessage).toBeDefined();
+            expect(mediaMessage.media[0].url).toBe(
+                `https://test-cloudinary.example/${imageMetadata.publicId}`
+            );
+
+            generateChatMediaUrl.mockClear();
+
+            const outsiderResponse = await request(app)
+                .get(`/api/chat/conversations/${conversation._id}/messages`)
+                .set("Authorization", `Bearer ${outsiderToken}`);
+
+            expect(outsiderResponse.status).toBe(403);
+            expect(generateChatMediaUrl).not.toHaveBeenCalled();
+        });
+
+        it("should delete uploaded media if the database transaction fails", async () => {
+            uploadChatAttachments.mockResolvedValue([imageMetadata]);
+
+            const saveSpy = jest
+                .spyOn(Conversation.prototype, "save")
+                .mockRejectedValueOnce(
+                    new Error("Simulated conversation update failure.")
+                );
+
+            let response;
+
+            try {
+                response = await request(app)
+                    .post(`/api/chat/conversations/${conversation._id}/media`)
+                    .set("Authorization", `Bearer ${artisanToken}`)
+                    .attach("media", imageBuffer, {
+                        filename: "test-image.jpg",
+                        contentType: "image/jpeg"
+                    });
+            } finally {
+                saveSpy.mockRestore();
+            }
+
+            expect(response.status).toBe(500);
+            expect(uploadChatAttachments).toHaveBeenCalledTimes(1);
+            expect(deleteChatMedia).toHaveBeenCalledWith([imageMetadata]);
+
+            expect(
+                await Message.countDocuments({
+                    conversation: conversation._id,
+                    type: "media"
+                })
+            ).toBe(0);
+        });
+
+        it("should allow a conversation participant to upload a video", async () => {
+            const videoMetadata = {
+                publicId: "craftad/chat/test-video",
+                resourceType: "video",
+                format: "mp4",
+                mimeType: "video/mp4",
+                size: videoBuffer.length,
+                originalName: "test-video.mp4"
+            };
+
+            uploadChatAttachments.mockResolvedValue([videoMetadata]);
+
+            const response = await request(app)
+                .post(`/api/chat/conversations/${conversation._id}/media`)
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .field("text", "Here is the video.")
+                .attach("media", videoBuffer, {
+                    filename: "test-video.mp4",
+                    contentType: "video/mp4"
+                });
+
+            expect(response.status).toBe(201);
+            expect(response.body.success).toBe(true);
+
+            const savedMessage = await Message.findOne({
+                conversation: conversation._id,
+                type: "media"
+            });
+
+            expect(savedMessage).not.toBeNull();
+            expect(savedMessage.media).toHaveLength(1);
+            expect(savedMessage.media[0].resourceType).toBe("video");
+            expect(savedMessage.media[0].format).toBe("mp4");
+
+            expect(response.body.data.media[0].url).toContain(
+                videoMetadata.publicId
+            );
+        });
 
     });
 

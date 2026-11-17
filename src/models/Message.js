@@ -33,9 +33,44 @@ const messageSchema = new mongoose.Schema(
         // price_offer = structured negotiation message
         type: {
             type: String,
-            enum: ["text", "price_offer"],
+            enum: ["text", "price_offer", "media"],
             default: "text"
         },
+        // Attachments for image and video chat messages.
+        media: [
+            {
+                publicId: {
+                    type: String,
+                    required: true
+                },
+
+                resourceType: {
+                    type: String,
+                    enum: ["image", "video"],
+                    required: true
+                },
+
+                format: {
+                    type: String,
+                    required: true
+                },
+
+                mimeType: {
+                    type: String,
+                    required: true
+                },
+
+                size: {
+                    type: Number,
+                    required: true
+                },
+
+                originalName: {
+                    type: String,
+                    required: true
+                }
+            }
+        ],
 
         text: {
             type: String,

@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Message = require("../models/Message");
 const Conversation = require("../models/Conversation");
 const Application = require("../models/Application");
+const {uploadChatAttachments, deleteChatMedia, generateChatMediaUrl} = require("../services/chatMediaService");
 
 // Get all conversations belonging to the logged-in user
 exports.getUserConversations = async (req, res) => {
@@ -300,6 +301,29 @@ exports.getConversationMessages = async (req, res) => {
 
             Message.countDocuments(filter)
         ]);
+        // Generate temporary delivery URLs for media messages.
+// This happens only after conversation membership is verified.
+        const messagesWithMediaUrls = await Promise.all(
+            messages.map(async (message) => {
+                if (
+                    message.type !== "media" ||
+                    !message.media ||
+                    message.media.length === 0
+                ) {
+                    return message;
+                }
+
+                const mediaWithUrls = message.media.map((file) => ({
+                    ...file,
+                    url: generateChatMediaUrl(file)
+                }));
+
+                return {
+                    ...message,
+                    media: mediaWithUrls
+                };
+            })
+        );
 
         return res.status(200).json({
             success: true,
@@ -307,7 +331,7 @@ exports.getConversationMessages = async (req, res) => {
             limit,
             totalMessages,
             totalPages: Math.ceil(totalMessages / limit),
-            messages
+            messages: messagesWithMediaUrls,
         });
 
     } catch (error) {
@@ -316,90 +340,6 @@ exports.getConversationMessages = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Failed to retrieve messages."
-        });
-    }
-};
-
-
-// Send a message inside a specific conversation
-exports.sendMessage = async (req, res) => {
-    try {
-        const { conversationId } = req.params;
-        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid conversation ID."
-            });
-        }
-        const { text } = req.body;
-        const userId = req.user.id;
-
-        if (typeof text !== "string" || !text.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: "Message text is required."
-            });
-        }
-
-        const conversation = await Conversation.findById(conversationId);
-
-        if (!conversation) {
-            return res.status(404).json({
-                success: false,
-                message: "Conversation not found."
-            });
-        }
-
-        const isCustomer =
-            conversation.customer.toString() === userId.toString();
-
-        const isArtisan =
-            conversation.artisan.toString() === userId.toString();
-
-        if (!isCustomer && !isArtisan) {
-            return res.status(403).json({
-                success: false,
-                message: "You are not authorized to send messages in this conversation."
-            });
-        }
-
-        if (conversation.isClosed) {
-            return res.status(400).json({
-                success: false,
-                message: "This conversation is closed."
-            });
-        }
-
-        const recipientId = isCustomer
-            ? conversation.artisan
-            : conversation.customer;
-
-        const message = await Message.create({
-            conversation: conversation._id,
-            job: conversation.job,
-            sender: userId,
-            recipient: recipientId,
-            type: "text",
-            text: text.trim()
-        });
-
-        conversation.lastMessage = text.trim();
-        conversation.lastMessageAt = new Date();
-
-        await conversation.save();
-
-        return res.status(201).json({
-            success: true,
-            message: "Message sent successfully.",
-            data: message
-        });
-
-    } catch (error) {
-        console.error("Send message error:", error);
-
-        return res.status(500).json({
-            success: false,
-            message: "Failed to send message."
         });
     }
 };
@@ -509,5 +449,221 @@ exports.sendMessage = async (req, res) => {
 
     } finally {
         await session.endSession();
+    }
+};
+exports.authorizeMediaUpload = async (req, res, next) => {
+    try {
+        const { conversationId } = req.params;
+        const userId = req.user.id;
+
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid conversation ID."
+            });
+        }
+
+        const conversation = await Conversation.findById(conversationId)
+            .select("customer artisan isClosed");
+
+        if (!conversation) {
+            return res.status(404).json({
+                success: false,
+                message: "Conversation not found."
+            });
+        }
+
+        const isParticipant =
+            conversation.customer.toString() === userId.toString() ||
+            conversation.artisan.toString() === userId.toString();
+
+        if (!isParticipant) {
+            return res.status(403).json({
+                success: false,
+                message: "You are not authorized to upload media to this conversation."
+            });
+        }
+
+        if (conversation.isClosed) {
+            return res.status(400).json({
+                success: false,
+                message: "This conversation is closed."
+            });
+        }
+
+        next();
+    } catch (error) {
+        console.error("Authorize chat media upload error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to authorize media upload."
+        });
+    }
+};
+
+exports.sendMediaMessage = async (req, res) => {
+    const { conversationId } = req.params;
+    const userId = req.user.id;
+
+    let uploadedMedia = [];
+    let databaseCommitted = false;
+
+    try {
+        if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid conversation ID."
+            });
+        }
+
+        const text =
+            typeof req.body.text === "string"
+                ? req.body.text.trim()
+                : "";
+
+        if (text.length > 5000) {
+            return res.status(400).json({
+                success: false,
+                message: "Caption cannot exceed 5000 characters."
+            });
+        }
+
+        if (!req.files || req.files.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "At least one image or video is required."
+            });
+        }
+
+        // Authorize before uploading anything to Cloudinary.
+        const conversation = await Conversation.findById(conversationId);
+
+        if (!conversation) {
+            return res.status(404).json({
+                success: false,
+                message: "Conversation not found."
+            });
+        }
+
+        const isCustomer =
+            conversation.customer.toString() === userId.toString();
+
+        const isArtisan =
+            conversation.artisan.toString() === userId.toString();
+
+        if (!isCustomer && !isArtisan) {
+            return res.status(403).json({
+                success: false,
+                message: "You are not authorized to send messages in this conversation."
+            });
+        }
+
+        if (conversation.isClosed) {
+            return res.status(400).json({
+                success: false,
+                message: "This conversation is closed."
+            });
+        }
+
+        const recipientId = isCustomer
+            ? conversation.artisan
+            : conversation.customer;
+
+        // Upload only after authorization succeeds.
+        uploadedMedia = await uploadChatAttachments(req.files);
+
+// Generate delivery URLs before saving the database message.
+// If URL generation fails, the catch block can clean up Cloudinary.
+        const responseMedia = uploadedMedia.map((file) => ({
+            ...file,
+            url: generateChatMediaUrl(file)
+        }));
+
+        const session = await mongoose.startSession();
+
+        let message;
+
+        try {
+            await session.withTransaction(async () => {
+                const currentConversation =
+                    await Conversation.findOne({
+                        _id: conversationId,
+                        isClosed: false,
+                        $or: [
+                            { customer: userId },
+                            { artisan: userId }
+                        ]
+                    }).session(session);
+
+                if (!currentConversation) {
+                    const error = new Error(
+                        "Conversation is no longer available."
+                    );
+                    error.statusCode = 409;
+                    throw error;
+                }
+
+                const [createdMessage] = await Message.create(
+                    [{
+                        conversation: currentConversation._id,
+                        job: currentConversation.job,
+                        sender: userId,
+                        recipient: currentConversation.customer.toString() === userId.toString()
+                            ? currentConversation.artisan
+                            : currentConversation.customer,
+                        type: "media",
+                        text,
+                        media: uploadedMedia
+                    }],
+                    { session }
+                );
+
+                currentConversation.lastMessage =
+                    text || `Sent ${uploadedMedia.length} attachment(s)`;
+
+                currentConversation.lastMessageAt =
+                    createdMessage.createdAt;
+
+                await currentConversation.save({ session });
+
+                message = createdMessage;
+            });
+            databaseCommitted = true;
+        } finally {
+            await session.endSession();
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: "Media message sent successfully.",
+            data: {
+                ...message.toObject(),
+                media: responseMedia
+            }
+        });
+
+    } catch (error) {
+        console.error("Send media message error:", error);
+
+        // Cloudinary uploads cannot be rolled back by MongoDB.
+        // Delete them if the message was not successfully saved.
+        if (uploadedMedia.length && !databaseCommitted) {
+            try {
+                await deleteChatMedia(uploadedMedia);
+            } catch (cleanupError) {
+                console.error(
+                    "Chat media cleanup failed:",
+                    cleanupError
+                );
+            }
+        }
+
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message: error.statusCode
+                ? error.message
+                : "Failed to send media message."
+        });
     }
 };

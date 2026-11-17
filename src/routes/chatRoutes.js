@@ -4,6 +4,7 @@ const router = express.Router();
 
 const { protect } = require("../middleware/authMiddleware");
 const chatController = require("../controllers/chatController");
+const uploadChatMedia = require("../middleware/chatUpload");
 
 router.use(protect);
 
@@ -21,7 +22,8 @@ router.get("/conversations/:conversationId/messages", chatController.getConversa
 
 // Send a message in a specific conversation
 router.post("/conversations/:conversationId/messages", chatController.sendMessage);
-
+// Upload images/videos to a private conversation
+router.post("/conversations/:conversationId/media", chatController.authorizeMediaUpload, uploadChatMedia, chatController.sendMediaMessage);
 
 
 
