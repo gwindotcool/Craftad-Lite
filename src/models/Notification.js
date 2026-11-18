@@ -20,6 +20,7 @@ const notificationSchema = new mongoose.Schema(
             enum: [
                 "JOB_APPLICATION",
                 "APPLICATION_ACCEPTED",
+                "APPLICATION_REJECTED",
                 "JOB_STARTED",
                 "JOB_COMPLETED",
                 "JOB_CONFIRMED",

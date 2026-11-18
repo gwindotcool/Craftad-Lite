@@ -17,6 +17,7 @@ const PlatformWallet = require("../models/PlatformWallet");
 const Escrow = require("../models/Escrow");
 const Transaction = require("../models/Transaction");
 const Conversation = require("../models/Conversation");
+const Message = require("../models/Message");
 const PriceOffer = require("../models/PriceOffer");
 // --------------------------------------------------
 // 1. TEST CONSTANTS
@@ -90,6 +91,33 @@ describe("Application Concurrency Protection", () => {
             password: "password",
             role: "artisan"
         });
+        // Create valid profiles for both artisans.
+
+// Acceptance requires an existing ArtisanProfile.
+        await ArtisanProfile.create([
+            {
+                user: artisanA._id,
+                skills: ["plumber"],
+                yearsOfExperience: 5,
+                bio: "Test artisan profile.",
+                serviceAreas: ["Lagos"],
+                location: {
+                    type: "Point",
+                    coordinates: [3.3792, 6.5244]
+                }
+            },
+            {
+                user: artisanB._id,
+                skills: ["plumber"],
+                yearsOfExperience: 3,
+                bio: "Second test artisan profile.",
+                serviceAreas: ["Lagos"],
+                location: {
+                    type: "Point",
+                    coordinates: [3.3800, 6.5250]
+                }
+            }
+        ]);
 
         // Generate authentication tokens.
         clientToken = generateToken(client._id, client.role);
@@ -143,6 +171,103 @@ describe("Application Concurrency Protection", () => {
         applicationA.currentOffer = initialOffer._id;
         applicationA.status = "negotiating";
         await applicationA.save();
+    });
+    it("should return the artisan's application with its populated latest price offer", async () => {
+        const artisanAToken = generateToken(artisanA._id, artisanA.role);
+
+        const response = await authenticatedRequest(
+            "get",
+            `/api/applications/my/${job._id}`,
+            artisanAToken
+        );
+
+        expect(response.status).toBe(200);
+        expect(response.body.success).toBe(true);
+
+        const application = response.body.application;
+
+        expect(application).not.toBeNull();
+        expect(application._id).toBe(applicationA._id.toString());
+
+        expect(application.artisan._id).toBe(artisanA._id.toString());
+
+        expect(application.currentOffer).not.toBeNull();
+        expect(application.currentOffer.amount).toBe(AGREED_PRICE);
+        expect(application.currentOffer.status).toBe("pending");
+
+        expect(application.currentOffer.proposedBy._id).toBe(
+            artisanA._id.toString()
+        );
+        expect(application.currentOffer.proposedBy.fullName).toBe("Artisan A");
+
+        expect(application.agreedPrice).toBeNull();
+    });
+    it("should create the artisan's application message as the first private conversation message", async () => {
+        const proposalMessage =
+            "I have reviewed your plumbing issue and can handle the repair.";
+
+        const response = await authenticatedRequest(
+            "post",
+            `/api/applications/apply/${job._id}`,
+            artisanBToken
+        ).send({
+            proposedPrice: AGREED_PRICE,
+            message: proposalMessage
+        });
+
+        expect(response.status).toBe(201);
+        expect(response.body.success).toBe(true);
+
+        const application = await Application.findOne({
+            job: job._id,
+            artisan: artisanB._id
+        });
+
+        expect(application).not.toBeNull();
+        expect(application.message).toBe(proposalMessage);
+        expect(application.proposedPrice).toBeNull();
+        expect(application.agreedPrice).toBeNull();
+        expect(application.currentOffer).toBeNull();
+
+        const conversation = await Conversation.findOne({
+            application: application._id
+        });
+
+        expect(conversation).not.toBeNull();
+        expect(conversation.customer.toString()).toBe(
+            client._id.toString()
+        );
+        expect(conversation.artisan.toString()).toBe(
+            artisanB._id.toString()
+        );
+
+        const messages = await Message.find({
+            conversation: conversation._id
+        });
+
+        expect(messages).toHaveLength(1);
+        expect(messages[0].text).toBe(proposalMessage);
+        expect(messages[0].sender.toString()).toBe(
+            artisanB._id.toString()
+        );
+        expect(messages[0].recipient.toString()).toBe(
+            client._id.toString()
+        );
+        expect(messages[0].type).toBe("text");
+
+        expect(conversation.lastMessage).toBe(proposalMessage);
+        expect(conversation.lastMessageAt.getTime()).toBe(
+            messages[0].createdAt.getTime()
+        );
+
+        // The customer must be able to retrieve the opening message.
+        const chatResponse = await request(app)
+            .get(`/api/chat/conversations/${conversation._id}/messages`)
+            .set("Authorization", `Bearer ${clientToken}`);
+
+        expect(chatResponse.status).toBe(200);
+        expect(chatResponse.body.messages).toHaveLength(1);
+        expect(chatResponse.body.messages[0].text).toBe(proposalMessage);
     });
 
     // --------------------------------------------------

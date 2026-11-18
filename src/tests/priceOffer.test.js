@@ -222,6 +222,50 @@ describe("Price offer negotiation integration", () => {
                 message => message.type === "price_offer"
             )).toBe(true);
         });
+        it("should return the customer's latest counteroffer on the artisan's application", async () => {
+            // Artisan submits the initial offer.
+            const firstResponse = await submitOffer(artisanToken, 25000);
+
+            expect(firstResponse.status).toBe(201);
+
+            // Customer counters the artisan's offer.
+            const counterResponse = await submitOffer(customerToken, 22000);
+
+            expect(counterResponse.status).toBe(201);
+
+            // Artisan retrieves their application.
+            const applicationResponse = await request(app)
+                .get(`/api/applications/my/${job._id}`)
+                .set("Authorization", `Bearer ${artisanToken}`);
+
+            expect(applicationResponse.status).toBe(200);
+            expect(applicationResponse.body.success).toBe(true);
+
+            const returnedApplication = applicationResponse.body.application;
+
+            expect(returnedApplication).not.toBeNull();
+
+            // The endpoint must return the latest counteroffer, not the original offer.
+            expect(returnedApplication.currentOffer.amount).toBe(22000);
+            expect(returnedApplication.currentOffer.status).toBe("pending");
+
+            // The customer must be identified as the proposer.
+            expect(returnedApplication.currentOffer.proposedBy._id).toBe(
+                customer._id.toString()
+            );
+
+            expect(returnedApplication.currentOffer.proposedBy.fullName).toBe(
+                "Offer Customer"
+            );
+
+            // The original offer must no longer be the active offer.
+            expect(returnedApplication.currentOffer._id).toBe(
+                counterResponse.body.data._id
+            );
+
+            expect(returnedApplication.proposedPrice).toBe(25000);
+            expect(returnedApplication.agreedPrice).toBeNull();
+        });
 
         it("should allow the artisan to counter the customer's offer", async () => {
             await submitOffer(artisanToken, 25000);

@@ -12,6 +12,7 @@ const mongoose = require("mongoose");
 const User = require("../models/User");
 const Job = require("../models/Job");
 const Application = require("../models/Application");
+const Notification = require("../models/Notification");
 const Wallet = require("../models/Wallet");
 const PlatformWallet = require("../models/PlatformWallet");
 const Escrow = require("../models/Escrow");
@@ -57,6 +58,32 @@ describe("Application acceptance and escrow integration", () => {
             password: "password123",
             role: "artisan"
         });
+        // Create real artisan profiles for acceptance tests.
+        // Coordinates here are test fixtures, not production defaults.
+        await ArtisanProfile.create([
+            {
+                user: artisan._id,
+                skills: ["electrician"],
+                yearsOfExperience: 5,
+                bio: "Test artisan profile.",
+                serviceAreas: ["Lagos"],
+                location: {
+                    type: "Point",
+                    coordinates: [3.3792, 6.5244]
+                }
+            },
+            {
+                user: secondArtisan._id,
+                skills: ["plumber"],
+                yearsOfExperience: 3,
+                bio: "Second test artisan profile.",
+                serviceAreas: ["Lagos"],
+                location: {
+                    type: "Point",
+                    coordinates: [3.3800, 6.5250]
+                }
+            }
+        ]);
 
         customerToken = generateToken(customer._id, "customer");
 
@@ -116,13 +143,34 @@ describe("Application acceptance and escrow integration", () => {
             proposedPrice: 22000,
             status: "pending"
         });
+        const competingConversation = await Conversation.create({
+            application: competingApplication._id,
+            job: job._id,
+            customer: customer._id,
+            artisan: secondArtisan._id
+        });
+
+        const competingOffer = await PriceOffer.create({
+            application: competingApplication._id,
+            conversation: competingConversation._id,
+            proposedBy: secondArtisan._id,
+            amount: 22000,
+            status: "pending"
+        });
+
+        competingApplication.currentOffer = competingOffer._id;
+        competingApplication.status = "negotiating";
+        await competingApplication.save();
+
 
         return {
             job,
             application,
             competingApplication,
             conversation,
-            initialOffer
+            initialOffer,
+            competingConversation,
+            competingOffer
         };
     };
 
@@ -132,8 +180,15 @@ describe("Application acceptance and escrow integration", () => {
 
     describe("Successful acceptance", () => {
         it("should accept an application and create the escrow record", async () => {
-            const { job, application, competingApplication } =
-                await createTestScenario();
+            const {
+                job,
+                application,
+                competingApplication,
+                conversation,
+                initialOffer,
+                competingConversation,
+                competingOffer
+            } = await createTestScenario();
 
             const response = await request(app)
                 .patch(`/api/applications/accept/${application._id}`)
@@ -198,6 +253,53 @@ describe("Application acceptance and escrow integration", () => {
                 await Application.findById(competingApplication._id);
 
             expect(updatedCompetingApplication.status).toBe("rejected");
+
+            // ============================================
+// CONVERSATION LIFECYCLE ASSERTIONS
+// ============================================
+
+// The winning application's conversation must remain open.
+            const acceptedConversation = await Conversation.findById(
+                conversation._id
+            );
+
+            expect(acceptedConversation).not.toBeNull();
+            expect(acceptedConversation.isClosed).toBe(false);
+
+
+// The competing application's conversation must be closed.
+            const rejectedConversation = await Conversation.findById(
+                competingConversation._id
+            );
+
+            expect(rejectedConversation).not.toBeNull();
+            expect(rejectedConversation.isClosed).toBe(true);
+
+
+// ============================================
+// PRICE OFFER LIFECYCLE ASSERTIONS
+// ============================================
+
+// The winning offer must remain accepted.
+            const acceptedOffer = await PriceOffer.findById(
+                initialOffer._id
+            );
+
+            expect(acceptedOffer).not.toBeNull();
+            expect(acceptedOffer.status).toBe("accepted");
+
+
+// The competing pending offer must be rejected.
+            const rejectedOffer = await PriceOffer.findById(
+                competingOffer._id
+            );
+
+            expect(rejectedOffer).not.toBeNull();
+            expect(rejectedOffer.status).toBe("rejected");
+
+            expect(rejectedOffer.respondedBy.toString()).toBe(
+                customer._id.toString()
+            );
 
             // Artisan profile should have been created.
             const artisanProfile = await ArtisanProfile.findOne({
@@ -279,6 +381,23 @@ describe("Application acceptance and escrow integration", () => {
 
             expect(updatedApplication.status).toBe("accepted");
             expect(updatedApplication.agreedPrice).toBe(25000);
+            // The artisan's application endpoint must return the accepted counteroffer.
+            const applicationViewResponse = await request(app)
+                .get(`/api/applications/my/${job._id}`)
+                .set("Authorization", `Bearer ${artisanToken}`);
+
+            expect(applicationViewResponse.status).toBe(200);
+            expect(applicationViewResponse.body.success).toBe(true);
+
+            const returnedApplication = applicationViewResponse.body.application;
+
+            expect(returnedApplication.status).toBe("accepted");
+            expect(returnedApplication.agreedPrice).toBe(25000);
+            expect(returnedApplication.currentOffer.amount).toBe(25000);
+            expect(returnedApplication.currentOffer.status).toBe("accepted");
+            expect(returnedApplication.currentOffer.proposedBy._id).toBe(
+                customer._id.toString()
+            );
 
             // The job must be assigned to the artisan.
             const updatedJob = await Job.findById(job._id);
@@ -914,5 +1033,92 @@ describe("Application acceptance and escrow integration", () => {
                 sessionSpy.mockRestore();
             }
         });
+    });
+
+    describe("Application rejection lifecycle", () => {
+
+        it("should reject a negotiating application, close its conversation, and reject its pending offer", async () => {
+
+            // 1. Create a complete negotiation scenario.
+            const {
+                application,
+                conversation,
+                initialOffer
+            } = await createTestScenario();
+
+            // 2. Use the artisan variable already declared
+            //    in the outer describe block.
+            const artisanToken = generateToken(
+                artisan._id,
+                "artisan"
+            );
+
+            // 3. Customer rejects the application.
+            const response = await request(app)
+                .patch(`/api/applications/${application._id}/reject`)
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+
+
+            // 4. Verify application status.
+            const updatedApplication = await Application.findById(
+                application._id
+            );
+
+            expect(updatedApplication).not.toBeNull();
+            expect(updatedApplication.status).toBe("rejected");
+
+
+            // 5. Verify conversation is closed.
+            const updatedConversation = await Conversation.findById(
+                conversation._id
+            );
+
+            expect(updatedConversation).not.toBeNull();
+            expect(updatedConversation.isClosed).toBe(true);
+
+
+            // 6. Verify pending offer is rejected.
+            const updatedOffer = await PriceOffer.findById(
+                initialOffer._id
+            );
+
+            expect(updatedOffer).not.toBeNull();
+            expect(updatedOffer.status).toBe("rejected");
+
+            expect(updatedOffer.respondedBy.toString()).toBe(
+                customer._id.toString()
+            );
+            // 7. Verify the artisan received an application rejection notification.
+            const rejectionNotification = await Notification.findOne({
+                user: artisan._id,
+                sender: customer._id,
+                type: "APPLICATION_REJECTED",
+                job: application.job
+            });
+
+            expect(rejectionNotification).not.toBeNull();
+            expect(rejectionNotification.title).toBe("Application Rejected");
+            expect(rejectionNotification.message).toBe(
+                'Your application for "Repair electrical wiring" was rejected.'
+            );
+            expect(rejectionNotification.isRead).toBe(false);
+
+
+            // 7. Verify artisan cannot send messages anymore.
+            const messageResponse = await request(app)
+                .post(
+                    `/api/chat/conversations/${conversation._id}/messages`
+                )
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .send({
+                    text: "Can we continue negotiating?"
+                });
+
+            expect(messageResponse.status).toBe(400);
+        });
+
     });
 });

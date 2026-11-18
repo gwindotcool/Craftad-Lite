@@ -1,179 +1,358 @@
+const mongoose = require("mongoose");
+const crypto = require("crypto");
+
 const Job = require("../models/Job");
 const Application = require("../models/Application");
-const mongoose = require("mongoose");
 const ArtisanProfile = require("../models/ArtisanProfile");
 const createNotification = require("../utils/notification");
+
 const PlatformWallet = require("../models/PlatformWallet");
 const Wallet = require("../models/Wallet");
 const Transaction = require("../models/Transaction");
 const Escrow = require("../models/Escrow");
-const crypto = require("crypto");
-const Conversation = require("../models/Conversation");
-const { reconcileApplicationAcceptance } = require("../services/paymentReconciliationService");
-const PriceOffer = require("../models/PriceOffer");
-const {submitOffer} = require("../services/priceOfferService");
 
+const Conversation = require("../models/Conversation");
+const Message = require("../models/Message");
+const PriceOffer = require("../models/PriceOffer");
+
+const {
+    reconcileApplicationAcceptance
+} = require("../services/paymentReconciliationService");
+
+const {
+    submitOffer
+} = require("../services/priceOfferService");
+
+
+/* =========================================================
+   SHARED HELPERS
+========================================================= */
+
+const MINIMUM_OFFER_AMOUNT = 5000;
+
+const isValidId = (id) => mongoose.isValidObjectId(id);
+
+const getUserId = (req) => {
+    const id = req.user?.id || req.user?._id;
+
+    if (!id || !isValidId(id)) {
+        const error = new Error("Authentication required.");
+        error.statusCode = 401;
+        throw error;
+    }
+
+    return new mongoose.Types.ObjectId(id);
+};
+
+const createHttpError = (message, statusCode = 400) => {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+};
+
+const sendError = (res, error, fallbackMessage) => {
+    const statusCode = error.statusCode || 500;
+
+    if (statusCode >= 500) {
+        console.error("[Application Controller Error]", error);
+    }
+
+    return res.status(statusCode).json({
+        success: false,
+        message: statusCode >= 500
+            ? fallbackMessage
+            : error.message
+    });
+};
+
+const notifySafely = async (notification) => {
+    try {
+        await createNotification(notification);
+    } catch (error) {
+        // Notification failures must never undo committed business operations.
+        console.error("[Application Notification Error]", error.message);
+    }
+};
+
+const isDuplicateKeyError = (error) => error?.code === 11000;
+
+const hasErrorLabel = (error, label) => {
+    return (
+        error?.hasErrorLabel?.(label) ||
+        error?.errorLabels?.includes(label)
+    );
+};
+
+
+/* =========================================================
+   1. APPLY FOR A JOB
+   POST /api/applications/apply/:jobId
+========================================================= */
 
 exports.applyForJob = async (req, res) => {
     let session;
 
     try {
+        const artisanId = getUserId(req);
         const { jobId } = req.params;
-        const artisanId = req.user.id;
+        const { message } = req.body;
 
-        if (!artisanId) {
-            return res.status(401).json({
-                success: false,
-                message: "Unauthorized: Missing user ID"
-            });
+        if (!isValidId(jobId)) {
+            throw createHttpError("Invalid job ID.", 400);
         }
 
-        const { proposedPrice, message } = req.body;
-
-        if (typeof message !== "string" || !message.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: "Please include a message with your application."
-            });
+        if (req.user.role !== "artisan") {
+            throw createHttpError(
+                "Only artisans can apply for jobs.",
+                403
+            );
         }
 
-        // 1. Start MongoDB session
+        if (
+            typeof message !== "string" ||
+            !message.trim()
+        ) {
+            throw createHttpError(
+                "An application message is required.",
+                400
+            );
+        }
+
         session = await mongoose.startSession();
 
-        let application;
+        let createdApplication;
         let customerId;
-        let createdJobId;
+        let jobTitle;
 
-        // 2. Start transaction
         await session.withTransaction(async () => {
-
-                    // 3. Find the job inside the transaction
             const job = await Job.findById(jobId).session(session);
 
             if (!job) {
-                const error = new Error("Job not found");
-                error.statusCode = 404;
-                throw error;
+                throw createHttpError("Job not found.", 404);
             }
 
-            if (job.status !== "open" || job.assignedArtisan != null) {
-                const error = new Error("Job not available");
-                error.statusCode = 409;
-                throw error;
+            if (job.status !== "open" || job.assignedArtisan) {
+                throw createHttpError(
+                    "This job is no longer accepting applications.",
+                    409
+                );
             }
 
-            // 4. Prevent customers from applying to their own jobs
             if (job.customer.toString() === artisanId.toString()) {
-                const error = new Error("You cannot apply to your own job");
-                error.statusCode = 400;
-                throw error;
+                throw createHttpError(
+                    "You cannot apply for your own job.",
+                    403
+                );
             }
 
-            // 5. Check for an existing application
             const existingApplication = await Application.findOne({
-                artisan: artisanId,
-                job: jobId
+                job: job._id,
+                artisan: artisanId
             }).session(session);
 
             if (existingApplication) {
-                const error = new Error("You have already applied for this job");
-                error.statusCode = 409;
-                throw error;
+                throw createHttpError(
+                    "You have already applied for this job.",
+                    409
+                );
             }
 
-            // 6. Atomically confirm job availability and increment revision
-            const jobUpdate = await Job.updateOne(
+            /*
+             * This conditional write is important.
+             *
+             * It serializes competing applications against the same job.
+             * If another transaction has already assigned or closed the job,
+             * this update will not match.
+             */
+            const jobLock = await Job.updateOne(
                 {
-                    _id: jobId,
+                    _id: job._id,
                     status: "open",
-                            assignedArtisan: null
+                    assignedArtisan: null
                 },
                 {
                     $inc: {
                         applicationRevision: 1
                     }
-                    },
-                { session }
+                },
+                {
+                    session
+                }
             );
 
-            if (jobUpdate.matchedCount !== 1) {
-                const error = new Error("Job is no longer available");
-                error.statusCode = 409;
-                throw error;
+            if (jobLock.matchedCount !== 1) {
+                throw createHttpError(
+                    "This job is no longer accepting applications.",
+                    409
+                );
             }
-            // 7. Create application inside the transaction
-            const createdApplications = await Application.create(
+
+            const [application] = await Application.create(
                 [
                     {
                         artisan: artisanId,
                         job: job._id,
+                        message: message.trim(),
                         proposedPrice: null,
-                        message
+                        status: "pending"
                     }
-                    ],
+                ],
                 { session }
             );
-            application = createdApplications[0];
-                // Create a private conversation for this application.
-                    await Conversation.create([{
-                        application: application._id, job: job._id, customer: job.customer, artisan: artisanId
-                    }], { session });customerId = job.customer;
-            createdJobId = job._id;
+
+            const [conversation] = await Conversation.create(
+                [
+                    {
+                        application: application._id,
+                        job: job._id,
+                        customer: job.customer,
+                        artisan: artisanId,
+                        lastMessage: message.trim(),
+                        isClosed: false
+                    }
+                ],
+                { session }
+            );
+
+            const [openingMessage] = await Message.create(
+                [
+                    {
+                        conversation: conversation._id,
+                        job: job._id,
+                        sender: artisanId,
+                        recipient: job.customer,
+                        type: "text",
+                        text: message.trim()
+                    }
+                ],
+                { session }
+            );
+
+// Keep the conversation timestamp identical to its first message.
+            conversation.lastMessageAt = openingMessage.createdAt;
+            await conversation.save({ session });
+
+            createdApplication = application;
+            customerId = job.customer;
+            jobTitle = job.title;
         });
-        // 8. Transaction has ommitted. Send notification.
-        try {
-            await createNotification({
-                user: customerId,
-                sender: artisanId,
-                type: "JOB_APPLICATION",
-                title: "New Job Application",
-                message: "An artisan has applied for your job.",
-                job: createdJobId
-            });
-        } catch (notificationError) {
-            console.error("Application notification error:", notificationError);
-        }
+
+        await notifySafely({
+            user: customerId,
+            sender: artisanId,
+            type: "JOB_APPLICATION",
+            title: "New Job Application",
+            message: `An artisan has applied for your job: ${jobTitle}.`,
+            job: createdApplication.job
+        });
+
         return res.status(201).json({
             success: true,
-            message: "Application created successfully",
-            application
+            message: "Application submitted successfully.",
+            application: createdApplication
         });
 
     } catch (error) {
-        console.error(
-            `[Apply For Job Error - Artisan ${req.user?.id}]:`,
-            error
-        );
+        if (isDuplicateKeyError(error)) {
+            return res.status(409).json({
+                success: false,
+                message: "You have already applied for this job."
+            });
+        }
 
-        if (error.code === 11000) {return res.status(409).json({
-            success: false,
-            message: "You have already applied for this job"
-        });}return res.status(error.statusCode || 500).json({success: false, message: error.message || "Internal server error while applying for job."});
+        return sendError(
+            res,
+            error,
+            "Unable to submit your application."
+        );
 
     } finally {
         if (session) {
-                    await session.endSession();
+            await session.endSession();
         }
     }
 };
 
 
+/* =========================================================
+   2. GET APPLICATIONS FOR A CUSTOMER'S JOB
+   GET /api/applications/job/:jobId
+========================================================= */
+
 exports.getJobApplications = async (req, res) => {
     try {
+        const customerId = getUserId(req);
         const { jobId } = req.params;
-        const clientId = req.user.id;
 
-        if (!clientId) return res.status(401).json({ success: false, message: "Unauthorized: Missing user ID" });
-
-        const job = await Job.findById(jobId);
-        if (!job) return res.status(404).json({ success: false, message: "Job not found" });
-
-        if (job.customer.toString() !== clientId.toString()) {
-            return res.status(403).json({ success: false, message: "You are not allowed to view these applications" });
+        if (!isValidId(jobId)) {
+            throw createHttpError("Invalid job ID.", 400);
         }
 
-        const applications = await Application.find({ job: jobId })
+        const job = await Job.findById(jobId).select(
+            "_id customer status assignedArtisan"
+        );
+
+        if (!job) {
+            throw createHttpError("Job not found.", 404);
+        }
+
+        if (job.customer.toString() !== customerId.toString()) {
+            throw createHttpError(
+                "You are not authorized to view these applications.",
+                403
+            );
+        }
+
+        const applications = await Application.find({
+            job: job._id
+        })
             .populate("artisan", "fullName email role")
+            .populate({
+                path: "currentOffer",
+                select: "amount status proposedBy createdAt",
+                populate: {
+                    path: "proposedBy",
+                    select: "fullName role"
+                }
+            })
+            .sort({ createdAt: -1 })
+            .lean();
+
+        return res.status(200).json({
+            success: true,
+            count: applications.length,
+            applications
+        });
+
+    } catch (error) {
+        return sendError(
+            res,
+            error,
+            "Unable to retrieve job applications."
+        );
+    }
+};
+
+
+/* =========================================================
+   3. GET THE LOGGED-IN ARTISAN'S APPLICATION FOR A JOB
+   GET /api/applications/my/:jobId
+========================================================= */
+
+exports.getMyJobApplication = async (req, res) => {
+    try {
+        const artisanId = getUserId(req);
+        const { jobId } = req.params;
+
+        if (!isValidId(jobId)) {
+            throw createHttpError("Invalid job ID.", 400);
+        }
+
+        const application = await Application.findOne({
+            job: jobId,
+            artisan: artisanId
+        })
+            .populate("artisan", "fullName role")
             .populate({
                 path: "currentOffer",
                 select: "amount status proposedBy createdAt",
@@ -184,184 +363,206 @@ exports.getJobApplications = async (req, res) => {
             })
             .lean();
 
-        return res.status(200).json({ success: true, count: applications.length, applications });
-
-    } catch (error) {
-        console.error(`[Get Applications Error - Job ${req.params?.jobId}]:`, error);
-        return res.status(500).json({ success: false, message: "Internal server error while fetching applications." });
-    }
-};
-
-
-exports.getMyJobApplication = async (req, res) => {
-    try {
-        const { jobId } = req.params;
-        const artisanId = req.user.id;
-
-        if (!mongoose.Types.ObjectId.isValid(jobId)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid job ID."
-            });
-        }
-
-        const application = await Application.findOne({
-            job: jobId,
-            artisan: artisanId
-        })
-            .populate("artisan", "fullName role")
-            .lean();
-
         return res.status(200).json({
             success: true,
             application
         });
 
     } catch (error) {
-        console.error(`[Get My Application Error - Job ${req.params?.jobId}]:`, error);
-
-        return res.status(500).json({
-            success: false,
-            message: "Could not retrieve your application."
-        });
+        return sendError(
+            res,
+            error,
+            "Unable to retrieve your application."
+        );
     }
 };
 
 
+/* =========================================================
+   4. ACCEPT AN APPLICATION
+   PATCH /api/applications/accept/:applicationId
+========================================================= */
+
 exports.acceptApplication = async (req, res) => {
     let session;
-    let stage = "initializing";
 
-    let application;
-    let job;
-    let clientId;
-    const actorId = req.user.id.toString();
     try {
-        stage = "starting MongoDB session";
-        session = await mongoose.startSession();
-
+        const actorId = getUserId(req);
         const { applicationId } = req.params;
 
-        stage = "running transaction";
+        if (!isValidId(applicationId)) {
+            throw createHttpError("Invalid application ID.", 400);
+        }
+
+        if (!["customer", "artisan"].includes(req.user.role)) {
+            throw createHttpError(
+                "You are not authorized to accept this application.",
+                403
+            );
+        }
+
+        session = await mongoose.startSession();
+
+        let result;
 
         await session.withTransaction(async () => {
-            // 1. Load the application being accepted.
-            stage = "reading application";
-
-            application = await Application.findOne({
+            /*
+             * Only a negotiating application can be accepted.
+             */
+            const application = await Application.findOne({
                 _id: applicationId,
                 status: "negotiating"
             }).session(session);
 
             if (!application) {
-                const error = new Error(
-                    "Application not found or not available for acceptance."
+                throw createHttpError(
+                    "Application not found or not available for acceptance.",
+                    404
                 );
-                error.statusCode = 404;
-                throw error;
             }
-            // 2. Load the job and identify the actual customer.
-            stage = "validating acceptance participants";
 
-            job = await Job.findById(application.job).session(session);
+            const job = await Job.findById(application.job).session(session);
 
             if (!job) {
-                const error = new Error("The job associated with this application was not found.");
-                error.statusCode = 404;
-                throw error;
+                throw createHttpError("Associated job not found.", 404);
             }
 
-            clientId = job.customer.toString();
+            const isCustomer =
+                job.customer.toString() === actorId.toString();
 
-            const artisanId = application.artisan.toString();
-
-            const isCustomer = actorId === clientId;
-            const isArtisan = actorId === artisanId;
+            const isArtisan =
+                application.artisan.toString() === actorId.toString();
 
             if (!isCustomer && !isArtisan) {
-                const error = new Error("You are not authorized to accept this application.");
-                error.statusCode = 403;
-                throw error;
-            }
-
-            // 2. Load the current pending offer.
-            stage = "validating final price offer";
-
-            if (!application.currentOffer) {
-                const error = new Error(
-                    "This application has no active price offer."
+                throw createHttpError(
+                    "You are not authorized to accept this application.",
+                    403
                 );
-                error.statusCode = 409;
-                throw error;
             }
 
-            const expectedProposerId = isCustomer
-                ? application.artisan
-                : job.customer;
+            /*
+             * The job must still be available.
+             */
+            if (job.status !== "open" || job.assignedArtisan) {
+                throw createHttpError(
+                    "This job has already been assigned or closed.",
+                    409
+                );
+            }
+
+            /*
+             * currentOffer is the latest pending negotiation offer.
+             * proposedPrice is deliberately not used here because it
+             * represents only the original artisan proposal.
+             */
+            if (!application.currentOffer) {
+                throw createHttpError(
+                    "There is no active price offer to accept.",
+                    400
+                );
+            }
 
             const finalOffer = await PriceOffer.findOne({
                 _id: application.currentOffer,
                 application: application._id,
-                status: "pending",
-                proposedBy: expectedProposerId
+                status: "pending"
             }).session(session);
 
             if (!finalOffer) {
-                const error = new Error(
-                    "The current offer is no longer available for acceptance."
+                throw createHttpError(
+                    "The current price offer is no longer pending.",
+                    409
                 );
-                error.statusCode = 409;
-                throw error;
             }
 
-            const agreedPrice = finalOffer.amount;
+            /*
+             * Participants must accept the other participant's offer.
+             *
+             * Customer accepts artisan offer.
+             * Artisan accepts customer counteroffer.
+             */
+            const expectedProposerId = isCustomer
+                ? application.artisan
+                : job.customer;
 
             if (
-                typeof agreedPrice !== "number" ||
-                !Number.isFinite(agreedPrice) ||
-                agreedPrice < 5000
+                finalOffer.proposedBy.toString() !==
+                expectedProposerId.toString()
             ) {
-                const error = new Error("The final offer amount is invalid.");
-                error.statusCode = 400;
-                throw error;
+                throw createHttpError(
+                    "Only the other participant's current offer can be accepted.",
+                    400
+                );
+            }
+            const amount = Number(finalOffer.amount);
+
+            if (
+                !Number.isFinite(amount) ||
+                amount < MINIMUM_OFFER_AMOUNT
+            ) {
+                throw createHttpError(
+                    "The final offer amount is invalid.",
+                    400
+                );
             }
 
-            // 3. Load or create the artisan profile.
-            stage = "finding artisan profile";
-
-            let artisanProfile = await ArtisanProfile.findOne({
+            /*
+             * Never invent an artisan's location.
+             * The profile must already exist and belong to this artisan.
+             */
+            const artisanProfile = await ArtisanProfile.findOne({
                 user: application.artisan
             }).session(session);
 
             if (!artisanProfile) {
-                const created = await ArtisanProfile.create([{
-                    user: application.artisan,
-                    skills: ["general"],
-                    yearsOfExperience: 0,
-                    bio: "Profile created when the application was accepted.",
-                    location: {
-                        type: "Point",
-                        coordinates: [3.3792, 6.5244]
-                    }
-                }], { session });
-
-                artisanProfile = created[0];
+                throw createHttpError(
+                    "The artisan must complete their profile before this application can be accepted.",
+                    409
+                );
             }
 
-            // 4. Assign the job using the final agreed price.
-            stage = "assigning job";
+            if (
+                !artisanProfile.location ||
+                artisanProfile.location.type !== "Point" ||
+                !Array.isArray(artisanProfile.location.coordinates) ||
+                artisanProfile.location.coordinates.length !== 2
+            ) {
+                throw createHttpError(
+                    "The artisan profile has an invalid service location. Ask the artisan to update their profile.",
+                    409
+                );
+            }
 
-            job = await Job.findOneAndUpdate(
+            /*
+             * Check for an existing escrow before making financial changes.
+             * The unique job index remains the final duplicate protection.
+             */
+            const existingEscrow = await Escrow.findOne({
+                job: job._id
+            }).session(session);
+
+            if (existingEscrow) {
+                throw createHttpError(
+                    "An escrow record already exists for this job.",
+                    409
+                );
+            }
+
+            /*
+             * Assign the job conditionally.
+             * This prevents two applications from winning the same job.
+             */
+            const assignedJob = await Job.findOneAndUpdate(
                 {
-                    _id: application.job,
-                    customer: clientId,
+                    _id: job._id,
+                    customer: job.customer,
                     status: "open",
                     assignedArtisan: null
                 },
                 {
                     $set: {
                         status: "assigned",
-                        agreedPrice,
+                        agreedPrice: amount,
                         assignedArtisan: artisanProfile._id
                     }
                 },
@@ -371,39 +572,26 @@ exports.acceptApplication = async (req, res) => {
                 }
             );
 
-            if (!job) {
-                const error = new Error(
-                    "Job is no longer available or unauthorized."
+            if (!assignedJob) {
+                throw createHttpError(
+                    "Another application has already been accepted for this job.",
+                    409
                 );
-                error.statusCode = 400;
-                throw error;
             }
 
-            // 5. Prevent duplicate escrow records.
-            stage = "checking existing escrow";
-
-            const existingEscrow = await Escrow.findOne({
-                job: job._id
-            }).session(session);
-
-            if (existingEscrow) {
-                const error = new Error(
-                    "An escrow record already exists for this job."
-                );
-                error.statusCode = 409;
-                throw error;
-            }
-
-            // 6. Debit the customer using the final offer amount.
-            stage = "deducting customer wallet";
-
-            const clientWallet = await Wallet.findOneAndUpdate(
+            /*
+             * Debit the customer's wallet by the full agreed amount.
+             * The conditional balance check prevents overdrafts.
+             */
+            const customerWallet = await Wallet.findOneAndUpdate(
                 {
-                    user: clientId,
-                    balance: { $gte: agreedPrice }
+                    user: job.customer,
+                    balance: { $gte: amount }
                 },
                 {
-                    $inc: { balance: -agreedPrice }
+                    $inc: {
+                        balance: -amount
+                    }
                 },
                 {
                     new: true,
@@ -411,66 +599,87 @@ exports.acceptApplication = async (req, res) => {
                 }
             );
 
-            if (!clientWallet) {
-                const error = new Error(
-                    `Insufficient funds. Please fund your wallet with at least ${agreedPrice} NGN.`
+            if (!customerWallet) {
+                throw createHttpError(
+                    "Insufficient wallet balance. Please fund your wallet before accepting this application.",
+                    400
                 );
-                error.statusCode = 400;
-                throw error;
             }
 
-            // 7. Update the platform escrow balance.
-            stage = "updating platform wallet";
-
-            await PlatformWallet.findOneAndUpdate(
-                { key: "main" },
+            /*
+             * Fund platform escrow with the full amount.
+             * The 5% platform fee is calculated later during release.
+             */
+            const platformWallet = await PlatformWallet.findOneAndUpdate(
                 {
-                    $inc: { escrowBalance: agreedPrice }
+                    key: "main"
                 },
                 {
+                    $inc: {
+                        escrowBalance: amount
+                    },
+                    $setOnInsert: {
+                        balance: 0,
+                        totalFees: 0
+                    }
+                },
+                {
+                    new: true,
                     upsert: true,
-                    session
+                    session,
+                    setDefaultsOnInsert: true
                 }
             );
 
-            // 8. Create escrow using exactly the accepted offer amount.
-            stage = "creating escrow";
+            if (!platformWallet) {
+                throw new Error("Unable to update the platform wallet.");
+            }
 
-            const escrowRef = `ESC-${crypto.randomBytes(6)
-                .toString("hex")
-                .toUpperCase()}`;
+            const escrowReference =
+                `ESC-${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
 
-            await Escrow.create([{
-                job: job._id,
-                client: clientId,
-                artisan: application.artisan,
-                amount: agreedPrice,
-                reference: escrowRef,
-                paymentStatus: "paid",
-                escrowStatus: "HELD"
-            }], { session });
+            const [escrow] = await Escrow.create(
+                [
+                    {
+                        client: job.customer,
+                        artisan: application.artisan,
+                        job: job._id,
+                        amount,
+                        reference: escrowReference,
+                        paymentStatus: "paid",
+                        escrowStatus: "HELD",
+                        platformFee: 0,
+                    }
+                ],
+                { session }
+            );
 
-            // 9. Create the financial transaction.
-            stage = "creating transaction record";
+            await Transaction.create(
+                [
+                    {
+                        user: job.customer,
+                        job: job._id,
+                        amount,
+                        type: "job_payment_escrow",
+                        status: "successful",
+                        reference: escrowReference,
+                        description: "Customer payment secured in job escrow."
+                    }
+                ],
+                { session }
+            );
 
-            await Transaction.create([{
-                user: clientId,
-                job: job._id,
-                amount: agreedPrice,
-                type: "job_payment_escrow",
-                status: "successful",
-                reference: escrowRef,
-                description: `Escrow lock for job: ${job.title}`
-            }], { session });
-
-            // 10. Accept the offer and record who accepted it.
-            stage = "accepting final price offer";
-
+            /*
+             * Mark the final offer accepted.
+             * The conditional update prevents accepting an offer that
+             * another request has already changed.
+             */
             const acceptedOffer = await PriceOffer.updateOne(
                 {
                     _id: finalOffer._id,
                     application: application._id,
-                    status: "pending"
+                    status: "pending",
+                    proposedBy: { $ne: actorId }
                 },
                 {
                     $set: {
@@ -482,160 +691,211 @@ exports.acceptApplication = async (req, res) => {
                 { session }
             );
 
-
             if (acceptedOffer.modifiedCount !== 1) {
-                const error = new Error(
-                    "The price offer has already been responded to."
+                throw createHttpError(
+                    "The price offer has already been responded to.",
+                    409
                 );
-                error.statusCode = 409;
-                throw error;
             }
 
-            // 11. Update the application.
-            stage = "accepting application";
-
-            application.status = "accepted";
-            application.agreedPrice = agreedPrice;
-
-            await application.save({ session });
-
-            // 12. Reject competing applications.
-            stage = "rejecting competing applications";
-
-            await Application.updateMany(
+            /*
+             * Claim the application conditionally.
+             * If a rejection or another acceptance wins, the transaction
+             * must abort and all financial changes above are rolled back.
+             */
+            const acceptedApplication = await Application.updateOne(
                 {
-                    job: job._id,
-                    _id: { $ne: applicationId },
-                    status: { $in: ["pending", "negotiating", "price_agreed"] }
+                    _id: application._id,
+                    status: "negotiating",
+                    currentOffer: finalOffer._id
                 },
                 {
-                    $set: { status: "rejected" }
+                    $set: {
+                        status: "accepted",
+                        agreedPrice: amount
+                    }
                 },
                 { session }
             );
+
+            if (acceptedApplication.modifiedCount !== 1) {
+                throw createHttpError(
+                    "This application has already been processed.",
+                    409
+                );
+            }
+
+            /*
+             * Reject all competing applications for this job.
+             */
+            const competingApplications = await Application.find({
+                job: job._id,
+                _id: { $ne: application._id },
+                status: {
+                    $in: ["pending", "negotiating", "price_agreed"]
+                }
+            })
+                .select("_id")
+                .session(session);
+
+            const competingIds = competingApplications.map(
+                (item) => item._id
+            );
+
+            if (competingIds.length > 0) {
+                await Application.updateMany(
+                    {
+                        _id: { $in: competingIds },
+                        status: {
+                            $in: ["pending", "negotiating", "price_agreed"]
+                        }
+                    },
+                    {
+                        $set: {
+                            status: "rejected"
+                        }
+                    },
+                    { session }
+                );
+
+                await Conversation.updateMany(
+                    {
+                        application: { $in: competingIds }
+                    },
+                    {
+                        $set: {
+                            isClosed: true
+                        }
+                    },
+                    { session }
+                );
+
+                await PriceOffer.updateMany(
+                    {
+                        application: { $in: competingIds },
+                        status: "pending"
+                    },
+                    {
+                        $set: {
+                            status: "rejected",
+                            respondedBy: actorId,
+                            respondedAt: new Date()
+                        }
+                    },
+                    { session }
+                );
+            }
+
+
+            result = {
+                applicationId: application._id,
+                jobId: job._id,
+                customerId: job.customer,
+                artisanId: application.artisan,
+                amount,
+                escrowReference,
+                escrowId: escrow._id
+            };
         });
 
-        // Transaction successfully committed.
-        stage = "sending notification";
+        /*
+         * The transaction has committed successfully.
+         * Notifications are intentionally outside the transaction.
+         */
+        const recipientId =
+            result.customerId.toString() === actorId.toString()
+                ? result.artisanId
+                : result.customerId;
 
-        try {
-            const acceptedByCustomer = actorId === clientId;
-
-            await createNotification({
-                user: acceptedByCustomer
-                    ? application.artisan
-                    : clientId,
-                sender: actorId,
-                type: "APPLICATION_ACCEPTED",
-                title: acceptedByCustomer
-                    ? "You Got the Job!"
-                    : "Your Counteroffer Was Accepted!",
-                message: acceptedByCustomer
-                    ? `Your application for '${job.title}' was accepted. The funds are locked in escrow. You can now start the job.`
-                    : `The artisan accepted your counteroffer for '${job.title}'. The agreed amount has been secured in escrow.`,
-                job: job._id
-            });
-        } catch (notificationError) {
-            console.error(
-                "[Application accepted, but notification failed]",
-                notificationError.stack || notificationError
-            );
-        }
+        await notifySafely({
+            user: recipientId,
+            sender: actorId,
+            type: "APPLICATION_ACCEPTED",
+            title: "Application Accepted",
+            message: "The application has been accepted and the agreed payment is secured in escrow.",
+            job: result.jobId
+        });
 
         return res.status(200).json({
             success: true,
-            message: "Application accepted and funds secured in escrow.",
+            message: "Application accepted and payment secured in escrow.",
             data: {
-                applicationId: application._id,
-                jobId: job._id,
-                agreedPrice: application.agreedPrice
+                applicationId: result.applicationId,
+                jobId: result.jobId,
+                agreedPrice: result.amount,
+                amount: result.amount,
+                escrowReference: result.escrowReference
             }
         });
 
     } catch (error) {
-        const message = error.message ||
-            "Internal server error during job assignment.";
-
-        const unknownCommitResult =
-            typeof error.hasErrorLabel === "function" &&
-            error.hasErrorLabel("UnknownTransactionCommitResult");
-
-        const transientTransactionError =
-            typeof error.hasErrorLabel === "function" &&
-            error.hasErrorLabel("TransientTransactionError");
-
-        if (unknownCommitResult) {
-            console.error("[Escrow commit outcome uncertain]", {
-                stage,
-                message
-            });
-
+        /*
+         * A transaction commit can sometimes return an unknown result.
+         * Reconciliation checks the actual persisted records before
+         * deciding whether acceptance succeeded.
+         */
+        if (hasErrorLabel(error, "UnknownTransactionCommitResult")) {
             try {
-                const reconciliation = await reconcileApplicationAcceptance({
-                    applicationId: req.params.applicationId,
-                    clientId
-                });
+                const actorId = getUserId(req);
+                const applicationId = req.params.applicationId;
 
-                if (reconciliation.status === "confirmed") {
-                    console.log(
-                        "[Escrow payment confirmed through reconciliation]",
-                        {
-                            applicationId: reconciliation.applicationId,
-                            escrowReference: reconciliation.escrowReference
-                        }
-                    );
+                const application = await Application.findById(
+                    applicationId
+                ).select("job");
 
-                    return res.status(200).json({
-                        success: true,
-                        message: "Application accepted and payment secured in escrow.",
-                        data: {
-                            applicationId: reconciliation.applicationId,
-                            jobId: reconciliation.jobId,
-                            escrowReference: reconciliation.escrowReference,
-                            amount: reconciliation.amount
+                if (application) {
+                    const job = await Job.findById(application.job)
+                        .select("customer");
+
+                    if (job) {
+                        const reconciliation =
+                            await reconcileApplicationAcceptance({
+                                applicationId,
+                                clientId: job.customer
+                            });
+
+                        if (reconciliation.status === "confirmed") {
+                            return res.status(200).json({
+                                success: true,
+                                message: "Application accepted and payment secured in escrow.",
+                                data: reconciliation
+                            });
                         }
-                    });
+                    }
                 }
             } catch (reconciliationError) {
-                console.error("[Payment reconciliation failed]", {
-                    message: reconciliationError.message
-                });
+                console.error(
+                    "[Acceptance Reconciliation Error]",
+                    reconciliationError
+                );
             }
 
             return res.status(503).json({
                 success: false,
-                paymentStatus: "unknown",
-                message: "We could not confirm the payment outcome. Do not retry the acceptance yet. Please check the job and wallet status."
+                message: "The payment result is being verified. Please check the application payment status before retrying.",
+                paymentStatus: "unknown"
             });
         }
 
-        if (transientTransactionError) {
-            console.error("[Transaction retry limit reached]", {
-                stage,
-                message
-            });
-
+        if (hasErrorLabel(error, "TransientTransactionError")) {
             return res.status(503).json({
                 success: false,
-                message: "The transaction could not be completed. Please check the job and wallet status before trying again."
+                message: "The acceptance could not be completed because of a temporary transaction conflict. Please try again."
             });
         }
 
-        const statusCode = error.statusCode || 500;
-
-        if (statusCode >= 500) {
-            console.error("[Job Assignment Failed]", {
-                stage,
-                name: error.name,
-                message,
-                clientId: req.user?.id
+        if (isDuplicateKeyError(error)) {
+            return res.status(409).json({
+                success: false,
+                message: "This job or application has already been processed."
             });
         }
 
-        return res.status(statusCode).json({
-            success: false,
-            message
-        });
+        return sendError(
+            res,
+            error,
+            "Unable to accept this application."
+        );
 
     } finally {
         if (session) {
@@ -645,135 +905,262 @@ exports.acceptApplication = async (req, res) => {
 };
 
 
-exports.rejectApplication = async (req, res) => {
-    try {
-        const { applicationId } = req.params;
-        const clientId = req.user.id;
+/* =========================================================
+   5. GET APPLICATION PAYMENT STATUS
+   GET /api/applications/:applicationId/payment-status
+========================================================= */
 
-        const application = await Application.findById(applicationId).populate("job");
-
-        if (!application) {
-            return res.status(404).json({ success: false, message: "Application not found." });
-        }
-
-        if (application.job.customer.toString() !== clientId.toString()) {
-            return res.status(403).json({ success: false, message: "You do not have permission to reject this application." });
-        }
-
-        if (application.status !== "pending") {
-            return res.status(400).json({ success: false, message: "Only pending applications can be rejected." });
-        }
-
-        application.status = "rejected";
-        await application.save();
-
-        await createNotification({
-            user: application.artisan,
-            sender: clientId,
-            type: "APPLICATION_REJECTED",
-            title: "Application Declined",
-            message: `The client declined your application for '${application.job.title}'.`,
-            job: application.job._id
-        });
-
-        return res.status(200).json({
-            success: true,
-            message: "Application successfully rejected."
-        });
-
-    } catch (error) {
-        console.error(`[Reject Application Error - App ${req.params?.applicationId}]:`, error);
-        return res.status(500).json({
-            success: false,
-            message: "Internal server error while rejecting the application."
-        });
-    }
-};
 exports.getApplicationPaymentStatus = async (req, res) => {
     try {
+        const customerId = getUserId(req);
         const { applicationId } = req.params;
-        const clientId = req.user.id;
 
-        // 1. Validate the application ID.
-        if (!mongoose.Types.ObjectId.isValid(applicationId)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid application ID."
-            });
+        if (!isValidId(applicationId)) {
+            throw createHttpError("Invalid application ID.", 400);
         }
 
-        // 2. Confirm that the application exists.
         const application = await Application.findById(applicationId)
-            .select("job");
+            .select("_id job");
 
         if (!application) {
-            return res.status(404).json({
-                success: false,
-                message: "Application not found."
-            });
+            throw createHttpError("Application not found.", 404);
         }
 
-        // 3. Confirm that this customer owns the job.
         const job = await Job.findOne({
             _id: application.job,
-            customer: clientId
+            customer: customerId
         }).select("_id");
 
         if (!job) {
-            return res.status(403).json({
-                success: false,
-                message: "You do not have permission to view this payment status."
-            });
+            throw createHttpError(
+                "You do not have permission to view this payment status.",
+                403
+            );
         }
 
-        // 4. Check the actual payment records.
-        const reconciliation = await reconcileApplicationAcceptance({
-            applicationId,
-            clientId
-        });
+        const reconciliation =
+            await reconcileApplicationAcceptance({
+                applicationId,
+                clientId: customerId
+            });
 
-        // 5. Return the verified payment status.
         if (reconciliation.status === "confirmed") {
             return res.status(200).json({
                 success: true,
                 paymentStatus: "confirmed",
-                message: "Payment is confirmed and recorded in escrow.",
-                data: {
-                    applicationId: reconciliation.applicationId,
-                    jobId: reconciliation.jobId,
-                    escrowReference: reconciliation.escrowReference,
-                    amount: reconciliation.amount
-                }
+                data: reconciliation
             });
         }
 
         return res.status(200).json({
             success: true,
             paymentStatus: "unknown",
-            message: "We could not currently verify the payment records. Please try checking again later."
+            message: "The payment records could not yet be fully confirmed."
         });
 
     } catch (error) {
-        console.error("[Application Payment Status Error]", {
-            applicationId: req.params?.applicationId,
-            message: error.message
-        });
-
-        return res.status(500).json({
-            success: false,
-            message: "Unable to retrieve payment status at this time."
-        });
+        return sendError(
+            res,
+            error,
+            "Unable to verify application payment status."
+        );
     }
 };
 
+
+/* =========================================================
+   6. REJECT AN APPLICATION
+   PATCH /api/applications/:applicationId/reject
+========================================================= */
+
+exports.rejectApplication = async (req, res) => {
+    let session;
+
+    try {
+        const customerId = getUserId(req);
+        const { applicationId } = req.params;
+
+        if (!isValidId(applicationId)) {
+            throw createHttpError("Invalid application ID.", 400);
+        }
+
+        if (req.user.role !== "customer") {
+            throw createHttpError(
+                "Only the customer who posted the job can reject an application.",
+                403
+            );
+        }
+
+        session = await mongoose.startSession();
+
+        let notificationData;
+
+        await session.withTransaction(async () => {
+            const application = await Application.findById(
+                applicationId
+            ).session(session);
+
+            if (!application) {
+                throw createHttpError("Application not found.", 404);
+            }
+
+            const job = await Job.findById(application.job).session(session);
+
+            if (!job) {
+                throw createHttpError("Associated job not found.", 404);
+            }
+
+            if (job.customer.toString() !== customerId.toString()) {
+                throw createHttpError(
+                    "You are not authorized to reject this application.",
+                    403
+                );
+            }
+
+            const rejectableStatuses = [
+                "pending",
+                "negotiating",
+                "rice_agreed"
+            ];
+
+            if (!rejectableStatuses.includes(application.status)) {
+                throw createHttpError(
+                    "This application can no longer be rejected.",
+                    409
+                );
+            }
+
+            /*
+             * An application with an escrow record must not be rejected
+             * through this endpoint. It requires the appropriate financial
+             * cancellation or refund workflow.
+             */
+            const existingEscrow = await Escrow.findOne({
+                job: job._id
+            }).session(session);
+
+            if (existingEscrow) {
+                throw createHttpError(
+                    "This job already has an escrow record. Use the appropriate cancellation or refund process.",
+                    409
+                );
+            }
+
+            const rejection = await Application.updateOne(
+                {
+                    _id: application._id,
+                    status: { $in: rejectableStatuses }
+                },
+                {
+                    $set: {
+                        status: "rejected"
+                    }
+                },
+                { session }
+            );
+
+            if (rejection.modifiedCount !== 1) {
+                throw createHttpError(
+                    "This application has already been processed.",
+                    409
+                );
+            }
+
+            await Conversation.updateOne(
+                {
+                    application: application._id
+                },
+                {
+                    $set: {
+                        isClosed: true
+                    }
+                },
+                { session }
+            );
+
+            await PriceOffer.updateMany(
+                {
+                    application: application._id,
+                    status: "pending"
+                },
+                {
+                    $set: {
+                        status: "rejected",
+                        respondedBy: customerId,
+                        respondedAt: new Date()
+                    }
+                },
+                { session }
+            );
+
+            notificationData = {
+                user: application.artisan,
+                sender: customerId,
+                type: "APPLICATION_REJECTED",
+                title: "Application Rejected",
+                message: `Your application for "${job.title}" was rejected.`,
+                job: job._id
+            };
+        });
+
+        await notifySafely(notificationData);
+
+        return res.status(200).json({
+            success: true,
+            message: "Application rejected successfully."
+        });
+
+    } catch (error) {
+        return sendError(
+            res,
+            error,
+            "Unable to reject this application."
+        );
+
+    } finally {
+        if (session) {
+            await session.endSession();
+        }
+    }
+};
+
+
+/* =========================================================
+   7. SUBMIT A PRICE OFFER OR COUNTEROFFER
+   POST /api/applications/:applicationId/offers
+========================================================= */
+
 exports.submitPriceOffer = async (req, res) => {
     try {
+        const userId = getUserId(req);
         const { applicationId } = req.params;
         const { amount } = req.body;
 
+        if (!isValidId(applicationId)) {
+            throw createHttpError("Invalid application ID.", 400);
+        }
+
+        if (!["customer", "artisan"].includes(req.user.role)) {
+            throw createHttpError(
+                "You are not authorized to submit a price offer.",
+                403
+            );
+        }
+
+        if (
+            typeof amount !== "number" ||
+            !Number.isFinite(amount) ||
+            amount < MINIMUM_OFFER_AMOUNT
+        ) {
+            throw createHttpError(
+                "Offer amount must be a valid number of at least ₦5,000.",
+                400
+            );
+        }
+
         const offer = await submitOffer({
             applicationId,
-            userId: req.user.id,
+            userId,
             role: req.user.role,
             amount
         });
@@ -785,59 +1172,63 @@ exports.submitPriceOffer = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Submit price offer error:", error);
-
-        return res.status(error.statusCode || 500).json({
-            success: false,
-            message: error.statusCode
-                ? error.message
-                : "Failed to submit price offer."
-        });
+        return sendError(
+            res,
+            error,
+            "Unable to submit the price offer."
+        );
     }
 };
 
 
+/* =========================================================
+   8. GET PRICE OFFER HISTORY
+   GET /api/applications/:applicationId/offers
+========================================================= */
+
 exports.getPriceOffers = async (req, res) => {
     try {
+        const userId = getUserId(req);
         const { applicationId } = req.params;
-        const userId = req.user.id;
 
-        if (!mongoose.isValidObjectId(applicationId)) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid application ID."
-            });
+        if (!isValidId(applicationId)) {
+            throw createHttpError("Invalid application ID.", 400);
         }
 
-        const application = await Application.findById(applicationId);
+        const application = await Application.findById(applicationId)
+            .select("_id artisan job");
 
         if (!application) {
-            return res.status(404).json({
-                success: false,
-                message: "Application not found."
-            });
+            throw createHttpError("Application not found.", 404);
         }
 
-        const job = await Job.findById(application.job);
+        const job = await Job.findById(application.job)
+            .select("_id customer");
+
+        if (!job) {
+            throw createHttpError("Associated job not found.", 404);
+        }
 
         const isArtisan =
             application.artisan.toString() === userId.toString();
 
         const isCustomer =
-            job && job.customer.toString() === userId.toString();
+            job.customer.toString() === userId.toString();
 
         if (!isArtisan && !isCustomer) {
-            return res.status(403).json({
-                success: false,
-                message: "You are not authorized to view these offers."
-            });
+            throw createHttpError(
+                "You are not authorized to view this negotiation.",
+                403
+            );
         }
 
         const offers = await PriceOffer.find({
             application: application._id
         })
             .populate("proposedBy", "fullName role")
-            .sort({ createdAt: 1 });
+            .populate("respondedBy", "fullName role")
+            .sort({ createdAt: 1 })
+            .lean();
 
         return res.status(200).json({
             success: true,
@@ -846,11 +1237,10 @@ exports.getPriceOffers = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Get price offers error:", error);
-
-        return res.status(500).json({
-            success: false,
-            message: "Failed to retrieve price offers."
-        });
+        return sendError(
+            res,
+            error,
+            "Unable to retrieve price offer history."
+        );
     }
 };
