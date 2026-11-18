@@ -294,76 +294,204 @@ exports.confirmJob = async (req, res) => {
     }
 };
 
+
 exports.getMyJobs = async (req, res) => {
     const userId = req.user.id;
 
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
-        const skip = (page - 1) * limit; // THE ACTUAL FIX
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+        const skip = (page - 1) * limit;
 
-        let jobs;
         let query = {};
 
         if (req.user.role === "customer") {
             query = { customer: userId };
         } else if (req.user.role === "artisan") {
-            const artisanProfile = await ArtisanProfile.findOne({ user: userId }).select("-__v");
+            const artisanProfile = await ArtisanProfile.findOne({
+                user: userId
+            }).select("_id");
+
             if (!artisanProfile) {
-                return res.status(404).json({ success: false, message: "Artisan profile not found" });
+                return res.status(404).json({
+                    success: false,
+                    message: "Artisan profile not found"
+                });
             }
+
             query = { assignedArtisan: artisanProfile._id };
         } else {
-            return res.status(403).json({ success: false, message: "Access denied" });
+            return res.status(403).json({
+                success: false,
+                message: "Access denied"
+            });
         }
 
-        const totalItems = await Job.countDocuments(query);
-        const totalPages = Math.ceil(totalItems / limit);
+        const [totalItems, jobs] = await Promise.all([
+            Job.countDocuments(query),
+            Job.find(query)
+                .select("-__v")
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean()
+        ]);
 
-        jobs = await Job.find(query)
-            .select("-__v")
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(limit);
+        const jobIds = jobs.map((job) => job._id);
+
+        let applications = [];
+
+        if (jobIds.length > 0) {
+            let applicationQuery = {
+                job: { $in: jobIds }
+            };
+
+            // Artisans can only retrieve their own application.
+            if (req.user.role === "artisan") {
+                applicationQuery.artisan = userId;
+            }
+
+            applications = await Application.find(applicationQuery)
+                .populate({
+                    path: "artisan",
+                    select: "fullName role"
+                })
+                .populate({
+                    path: "currentOffer",
+                    select: "amount status proposedBy createdAt",
+                    populate: {
+                        path: "proposedBy",
+                        select: "fullName role"
+                    }
+                })
+                .sort({ createdAt: -1 })
+                .lean();
+        }
+
+        const applicationsByJob = new Map();
+
+        for (const application of applications) {
+            const jobId = application.job.toString();
+
+            if (!applicationsByJob.has(jobId)) {
+                applicationsByJob.set(jobId, []);
+            }
+
+            applicationsByJob.get(jobId).push(application);
+        }
+
+        const jobsWithNegotiations = jobs.map((job) => {
+            const jobApplications =
+                applicationsByJob.get(job._id.toString()) || [];
+
+            if (req.user.role === "customer") {
+                return {
+                    ...job,
+                    applications: jobApplications,
+                    applicationsCount: jobApplications.length
+                };
+            }
+
+            return {
+                ...job,
+                myApplication: jobApplications[0] || null
+            };
+        });
 
         return res.status(200).json({
             success: true,
-            count: jobs.length,
-            pagination: { page, limit, totalItems, totalPages },
-            source: "mongodb 🐢",
-            jobs
+            count: jobsWithNegotiations.length,
+            pagination: {
+                page,
+                limit,
+                totalItems,
+                totalPages: Math.ceil(totalItems / limit)
+            },
+            source: "mongodb",
+            jobs: jobsWithNegotiations
         });
 
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        console.error("Get my jobs error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
     }
 };
 
+
 exports.getAvailableJobs = async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
-        const skip = (page - 1) * limit; // THE ACTUAL FIX
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+        const skip = (page - 1) * limit;
 
         const query = { status: "open" };
-        const totalItems = await Job.countDocuments(query);
-        const totalPages = Math.ceil(totalItems / limit);
 
-        const jobs = await Job.find(query)
-            .select("-__v")
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(limit);
+        const [totalItems, jobs] = await Promise.all([
+            Job.countDocuments(query),
+            Job.find(query)
+                .select("-__v")
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean()
+        ]);
+
+        const jobIds = jobs.map((job) => job._id);
+
+        // Only retrieve applications belonging to the logged-in artisan.
+        const applications = jobIds.length
+            ? await Application.find({
+                job: { $in: jobIds },
+                artisan: req.user.id
+            })
+                .populate({
+                    path: "currentOffer",
+                    select: "amount status proposedBy createdAt",
+                    populate: {
+                        path: "proposedBy",
+                        select: "fullName role"
+                    }
+                })
+                .lean()
+            : [];
+
+        const applicationByJob = new Map(
+            applications.map((application) => [
+                application.job.toString(),
+                application
+            ])
+        );
+
+        const jobsWithNegotiations = jobs.map((job) => ({
+            ...job,
+            myApplication:
+                applicationByJob.get(job._id.toString()) || null
+        }));
 
         return res.status(200).json({
             success: true,
-            count: jobs.length,
-            pagination: { page, limit, totalItems, totalPages },
-            source: "mongodb 🐢",
-            jobs
+            count: jobsWithNegotiations.length,
+            pagination: {
+                page,
+                limit,
+                totalItems,
+                totalPages: Math.ceil(totalItems / limit)
+            },
+            source: "mongodb",
+            jobs: jobsWithNegotiations
         });
+
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        console.error("Get available jobs error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
     }
 };
 
