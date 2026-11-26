@@ -16,7 +16,8 @@ const transactionSchema = new mongoose.Schema(
                 "job_payment_release",
                 "platform_fee",
                 "escrow_refund",
-                "escrow_funded"
+                "escrow_funded",
+                "withdrawal_refund"
             ],
             required: true
         },
@@ -32,13 +33,25 @@ const transactionSchema = new mongoose.Schema(
             required: true,
             unique: true
         },
+        idempotencyKey: {
+            type: String,
+            trim: true,
+            minlength: 8,
+            maxlength: 128,
+            default: undefined
+        },
 
+        requestHash: {
+            type: String,
+            default: undefined
+        },
         status: {
             type: String,
             enum: [
                 "pending",
                 "successful",
-                "failed"
+                "failed",
+                "requires_review"
             ],
             default: "pending"
         },
@@ -51,10 +64,64 @@ const transactionSchema = new mongoose.Schema(
         job: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "Job"
+        },
+        relatedTransaction: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Transaction",
+            default: null
+        },
+
+        paystack: {
+            transferCode: {
+                type: String,
+                default: null
+            },
+            transferId: {
+                type: Number,
+                default: null
+            },
+            recipientCode: {
+                type: String,
+                default: null
+            },
+            transferStatus: {
+                type: String,
+                enum: [
+                    "pending",
+                    "success",
+                    "failed",
+                    "reversed",
+                    "otp",
+                    "abandoned",
+                    "blocked",
+                    "rejected",
+                    "received"
+                ],
+                default: null
+            },
+            lastWebhookAt: {
+                type: Date,
+                default: null
+            }
         }
+
     },
     {
         timestamps: true
+    }
+);
+transactionSchema.index(
+    {
+        user: 1,
+        type: 1,
+        idempotencyKey: 1
+    },
+    {
+        unique: true,
+        name: "user_1_type_1_idempotencyKey_1",
+        partialFilterExpression: {
+            idempotencyKey: { $type: "string" }
+        }
     }
 );
 
