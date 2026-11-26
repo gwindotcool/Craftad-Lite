@@ -1,12 +1,17 @@
+
 const express = require("express");
 const router = express.Router();
-const { getAllTransactions } = require("../controllers/adminTransactionController");
-const { protectAdmin, restrictTo } = require("../middleware/adminAuth"); // Match your middleware path
 
-// Protect all transaction routes
+const {
+    getAllTransactions,
+    getWithdrawalTransactions
+} = require("../controllers/adminTransactionController");
+
+const { protectAdmin } = require("../middleware/adminAuth");
+
 router.use(protectAdmin);
 
-// Get all marketplace transactions
+router.get("/withdrawals", getWithdrawalTransactions);
 router.get("/", getAllTransactions);
 
 module.exports = router;
