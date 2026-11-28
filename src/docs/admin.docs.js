@@ -62,15 +62,6 @@
  *           type: boolean
  *           example: false
  *
- *     ArtisanVerificationRequest:
- *       type: object
- *       required:
- *         - isVerified
- *       properties:
- *         isVerified:
- *           type: boolean
- *           example: true
- *
  * /api/admin/auth/login:
  *   post:
  *     summary: Admin login
@@ -160,61 +151,6 @@
  *         description: Missing, invalid or inactive admin authentication
  *       '500':
  *         description: Failed to retrieve escrows
- *
- * /api/admin/escrows/{id}/force-release:
- *   post:
- *     summary: Force-release an escrow
- *     description: >
- *       Allows a super_admin to force-release a held escrow to the artisan.
- *       The artisan receives the escrow amount minus the platform fee.
- *       Only escrows with HELD status can be force-released.
- *     tags: [Admin Escrows]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema:
- *           type: string
- *     responses:
- *       '200':
- *         description: Escrow force-released successfully
- *       '401':
- *         description: Missing, invalid or inactive admin authentication
- *       '403':
- *         description: Super admin permission required
- *       '404':
- *         description: Active held escrow not found
- *       '500':
- *         description: Failed to force-release escrow
- *
- * /api/admin/escrows/{id}/refund:
- *   post:
- *     summary: Refund an escrow
- *     description: >
- *       Allows a super_admin to refund an escrow to the customer.
- *       Escrows with HELD or DISPUTED status can be refunded.
- *     tags: [Admin Escrows]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: id
- *         required: true
- *         schema:
- *           type: string
- *     responses:
- *       '200':
- *         description: Escrow refunded successfully
- *       '401':
- *         description: Missing, invalid or inactive admin authentication
- *       '403':
- *         description: Super admin permission required
- *       '404':
- *         description: Valid escrow not found for refund
- *       '500':
- *         description: Failed to refund escrow
  *
  * /api/admin/transactions:
  *   get:
@@ -306,38 +242,4 @@
  *         description: User not found
  *       '500':
  *         description: Failed to update user status
- *
- * /api/admin/users/{userId}/verify:
- *   patch:
- *     summary: Verify or unverify an artisan
- *     description: >
- *       Allows an authenticated active administrator to change an artisan's
- *       verification status. Verification applies only to users whose role
- *       is artisan. The requested value must differ from the current value.
- *     tags: [Admin Users]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: userId
- *         required: true
- *         schema:
- *           type: string
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             $ref: '#/components/schemas/ArtisanVerificationRequest'
- *     responses:
- *       '200':
- *         description: Artisan verification status updated successfully
- *       '400':
- *         description: Invalid verification value, non-artisan user or status unchanged
- *       '401':
- *         description: Missing, invalid or inactive admin authentication
- *       '404':
- *         description: User not found
- *       '500':
- *         description: Failed to update artisan verification
  */

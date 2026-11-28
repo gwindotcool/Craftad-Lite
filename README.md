@@ -94,3 +94,57 @@ Runs a high-level NPM security audit.
 
 Executes the Jest integration test suite.
 Deployment is blocked if any of these steps fail.
+
+
+## 🗂️ Production Database Index Migration
+
+Craftad Lite includes a migration script for creating and validating required MongoDB production indexes.
+
+### Requirements
+
+- A valid `MONGODB_URI` environment variable.
+- Access to the intended MongoDB database.
+- The database name must be `craftad_Lite_DB`.
+
+### Available Commands
+
+**1. Check existing indexes (dry run)**
+
+```bash
+npm run indexes:check
+```
+
+Connects to MongoDB, validates existing index definitions, checks data required for unique indexes, and reports missing indexes.
+
+This command does not create or modify indexes.
+
+**2. Apply missing indexes**
+
+```bash
+npm run indexes:apply
+```
+
+Runs all preflight checks before attempting to create missing indexes.
+
+Only use this command after reviewing the dry-run output and confirming that the target database is correct.
+
+### Migration Safety
+
+The migration validates all eight index definitions before entering the index creation phase.
+
+It checks for:
+- Existing indexes with incompatible definitions.
+- Duplicate wallet owners.
+- Duplicate transaction references.
+- Duplicate transaction idempotency keys.
+- Duplicate artisan media public IDs.
+- Duplicate review job references.
+- Missing or invalid values required by unique indexes.
+
+The migration does not automatically delete or modify conflicting records. Resolve reported data issues before retrying.
+
+**Important:** Index creation is not atomic across all eight indexes. If an index creation fails during the apply phase, indexes successfully created earlier in that phase remain in the database. Rerunning the migration after resolving the issue is supported because matching existing indexes are recognized.
+
+This is a manually executed operational migration. It must not run automatically during application startup, server boot, or routine deployment.
+
+Never run the apply command against production without reviewing the target database and obtaining the required deployment authorization.

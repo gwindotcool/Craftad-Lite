@@ -1,5 +1,5 @@
 require("./setup");
-
+const mongoose = require("mongoose");
 process.env.JWT_SECRET = "test_super_secret_key_for_jest";
 process.env.NODE_ENV = "test";
 
@@ -36,10 +36,17 @@ describe("Review API Integration Tests", () => {
             location: "Lagos",
             status: "customer_confirmed",
             assignedArtisan: artisanProfile._id,
+
+            verifiedWork: {
+                isVerified: true,
+                verifiedAt: new Date(),
+                escrow: new mongoose.Types.ObjectId(),
+                payoutTransaction: new mongoose.Types.ObjectId()
+            },
+
             ...overrides
         });
     };
-
     beforeEach(async () => {
         customer = await User.create({
             fullName: "Test Customer",
@@ -82,6 +89,26 @@ describe("Review API Integration Tests", () => {
 
     describe("Successful review creation", () => {
         it("should create a review and update the artisan's rating", async () => {
+
+            // Create two existing reviews so the service can calculate
+            // the artisan's real rating from Review documents.
+            await Review.create([
+                {
+                    customer: customer._id,
+                    artisan: artisan._id,
+                    job: new mongoose.Types.ObjectId(),
+                    rating: 4,
+                    comment: "Good work"
+                },
+                {
+                    customer: anotherCustomer._id,
+                    artisan: artisan._id,
+                    job: new mongoose.Types.ObjectId(),
+                    rating: 4,
+                    comment: "Very good work"
+                }
+            ]);
+
             const res = await request(app)
                 .post(`/api/reviews/${job._id}`)
                 .set("Authorization", `Bearer ${customerToken}`)
@@ -245,6 +272,26 @@ describe("Review API Integration Tests", () => {
             expect(res.statusCode).toBe(404);
             expect(res.body.message).toBe(
                 "Assigned artisan profile not found"
+            );
+        });
+        it("should reject a review when the job has no verified payout", async () => {
+            const unverifiedJob = await createJob({
+                verifiedWork: {
+                    isVerified: false,
+                    escrow: null,
+                    payoutTransaction: null
+                }
+            });
+
+            const res = await request(app)
+                .post(`/api/reviews/${unverifiedJob._id}`)
+                .set("Authorization", `Bearer ${customerToken}`)
+                .send({ rating: 5 });
+
+            expect(res.statusCode).toBe(400);
+
+            expect(res.body.message).toBe(
+                "This job must have a verified payout before leaving a review"
             );
         });
     });

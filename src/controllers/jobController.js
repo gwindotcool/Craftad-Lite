@@ -10,6 +10,8 @@ const Escrow = require("../models/Escrow");
 const crypto = require("crypto"); // FIXED: Needed for reference generation
 const redis = require("../config/redis");
 const { uploadJobMedia, deleteJobMedia } = require("../services/jobMediaService");
+const { releaseJobEscrow } = require("../services/escrowReleaseService");
+const {getPublicArtisanSummaries} = require("../services/artisanProfileService");
 
 
 exports.createJob = async (req, res) => {
@@ -179,120 +181,47 @@ exports.completeJob = async (req, res) => {
     }
 };
 
-exports.confirmJob = async (req, res) => {
-    const session = await mongoose.startSession();
-    session.startTransaction();
 
+exports.confirmJob = async (req, res) => {
     try {
         const { jobId } = req.params;
-        const clientId = req.user.id;
+        const clientId = req.user?.id || req.user?._id;
 
-        if (!clientId) throw new Error("Unauthorized: Missing user ID");
+        const result = await releaseJobEscrow({
+            clientId,
+            jobId
+        });
 
-        const job = await Job.findById(jobId).session(session);
-        if (!job) throw new Error("Job not found");
-
-        if (job.customer.toString() !== clientId.toString()) {
-            throw new Error("You are not allowed to confirm this job");
-        }
-        if (job.status !== "completed") {
-            throw new Error("Job must be marked completed by the artisan first");
-        }
-
-        // 1. FIND AND LOCK THE ASSOCIATED ESCROW DOCUMENT (CRITICAL BRIDGE)
-        const escrow = await Escrow.findOne({ job: jobId, escrowStatus: "HELD" }).session(session);
-        if (!escrow) {
-            throw new Error("Active escrow record not found for this job");
-        }
-
-        const artisanProfile = await ArtisanProfile.findById(job.assignedArtisan).session(session);
-        if (!artisanProfile) throw new Error("Assigned artisan profile not found");
-
-        const artisanUserId = artisanProfile.user;
-
-        // 2. CALCULATE USING THE ESCROW AMOUNT (Source of Truth)
-        const ESCROW_AMOUNT = escrow.amount;
-        const PLATFORM_FEE = Math.floor(ESCROW_AMOUNT * 0.05);
-        const ARTISAN_PAYOUT = ESCROW_AMOUNT - PLATFORM_FEE;
-
-        // 3. UPDATE ESCROW STATE TO PREVENT RE-ENTRANCY
-        escrow.escrowStatus = "RELEASED";
-        escrow.platformFee = PLATFORM_FEE;
-        await escrow.save({ session });
-
-        const platformWallet = await PlatformWallet.findOneAndUpdate(
-            { key: "main" },
-            {
-                $inc: {
-                    escrowBalance: -ESCROW_AMOUNT,
-                    balance: PLATFORM_FEE,
-                    totalFees: PLATFORM_FEE
-                }
-            },
-            { session, returnDocument: "after", upsert: true }
-        );
-
-        if (!platformWallet || platformWallet.escrowBalance < 0) {
-            throw new Error("Critical Error: Escrow balance fell below zero.");
-        }
-
-        const artisanWallet = await Wallet.findOneAndUpdate(
-            { user: artisanUserId },
-            { $inc: { balance: ARTISAN_PAYOUT } },
-            { session, returnDocument: "after" }
-        );
-
-        if (!artisanWallet) throw new Error("Artisan wallet not found. Payout aborted.");
-
-        await Transaction.insertMany([{
-            user: artisanUserId,
-            job: job._id,
-            amount: ARTISAN_PAYOUT,
-            type: "job_payment_release",
-            status: "successful",
-            reference: `PAYOUT-${crypto.randomBytes(6).toString("hex").toUpperCase()}`,
-            description: `Payment received for completed job: ${job.title}`
-        }, {
-            user: clientId,
-            job: job._id,
-            amount: PLATFORM_FEE,
-            type: "platform_fee",
-            status: "successful",
-            reference: `FEE-${crypto.randomBytes(6).toString("hex").toUpperCase()}`,
-            description: `Platform fee collected for job: ${job.title}`
-        }], { session });
-
-        job.status = "customer_confirmed";
-        await job.save({ session });
-
-        await session.commitTransaction();
-
+        // Notify the artisan only after the financial transaction succeeds.
         await createNotification({
-            user: artisanUserId,
+            user: result.artisanUserId,
             sender: clientId,
             type: "JOB_CONFIRMED",
             title: "Job Confirmed & Paid",
-            message: `The client confirmed the job. ${ARTISAN_PAYOUT} NGN has been credited to your wallet.`,
-            job: job._id
+            message: `The client confirmed the job. ${result.artisanPayout} NGN has been credited to your wallet.`,
+            job: result.jobId
         });
 
         return res.status(200).json({
             success: true,
             message: "Job confirmed and funds released to artisan",
             data: {
-                totalEscrowReleased: ESCROW_AMOUNT,
-                artisanReceived: ARTISAN_PAYOUT,
-                platformFee: PLATFORM_FEE
+                totalEscrowReleased: result.escrowAmount,
+                artisanReceived: result.artisanPayout,
+                platformFee: result.platformFee
             }
         });
 
     } catch (error) {
-        if (session.inTransaction()) await session.abortTransaction();
-        return res.status(400).json({ success: false, message: error.message });
-    } finally {
-        await session.endSession();
+        console.error("Confirm job error:", error);
+
+        return res.status(400).json({
+            success: false,
+            message: error.message || "Failed to confirm job."
+        });
     }
 };
+
 
 
 exports.getMyJobs = async (req, res) => {
@@ -367,7 +296,31 @@ exports.getMyJobs = async (req, res) => {
                 .sort({ createdAt: -1 })
                 .lean();
         }
+// Add public-safe artisan reputation data to customer application cards.
+        if (req.user.role === "customer" && applications.length > 0) {
+            const artisanUserIds = applications
+                .map((application) => application.artisan?._id)
+                .filter(Boolean);
 
+            const reputationByArtisan =
+                await getPublicArtisanSummaries(artisanUserIds);
+
+            applications = applications.map((application) => {
+                const artisanId = application.artisan?._id?.toString();
+
+                if (!artisanId || !application.artisan) {
+                    return application;
+                }
+
+                return {
+                    ...application,
+                    artisan: {
+                        ...application.artisan,
+                        reputation: reputationByArtisan.get(artisanId) || null
+                    }
+                };
+            });
+        }
         const applicationsByJob = new Map();
 
         for (const application of applications) {
@@ -590,7 +543,7 @@ exports.rejectJob = async (req, res) => {
             status: "successful",
             reference: refundRef,
             description: `Escrow refund: Artisan withdrew from job: ${job.title}`
-        }], { session });
+        }], { session, ordered: true });
 
         await session.commitTransaction();
 

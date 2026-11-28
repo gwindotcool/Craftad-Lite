@@ -22,6 +22,9 @@ const {
 const {
     submitOffer
 } = require("../services/priceOfferService");
+const {
+    getPublicArtisanSummaries
+} = require("../services/artisanProfileService");
 
 
 /* =========================================================
@@ -303,7 +306,7 @@ exports.getJobApplications = async (req, res) => {
             );
         }
 
-        const applications = await Application.find({
+        let applications = await Application.find({
             job: job._id
         })
             .populate("artisan", "fullName email role")
@@ -317,7 +320,31 @@ exports.getJobApplications = async (req, res) => {
             })
             .sort({ createdAt: -1 })
             .lean();
+// Add public-safe artisan reputation data to customer application cards.
+        if (applications.length > 0) {
+            const artisanUserIds = applications
+                .map((application) => application.artisan?._id)
+                .filter(Boolean);
 
+            const reputationByArtisan =
+                await getPublicArtisanSummaries(artisanUserIds);
+
+            applications = applications.map((application) => {
+                const artisanId = application.artisan?._id?.toString();
+
+                if (!artisanId || !application.artisan) {
+                    return application;
+                }
+
+                return {
+                    ...application,
+                    artisan: {
+                        ...application.artisan,
+                        reputation: reputationByArtisan.get(artisanId) || null
+                    }
+                };
+            });
+        }
         return res.status(200).json({
             success: true,
             count: applications.length,

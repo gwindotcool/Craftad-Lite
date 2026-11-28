@@ -1,98 +1,362 @@
+const crypto = require("crypto");
+const User = require("../models/User");
 const mongoose = require("mongoose");
 const Wallet = require("../models/Wallet");
 const Transaction = require("../models/Transaction"); // You MUST track this
+const {requestWithdrawal: processWithdrawal} = require("../services/withdrawalService");
+const { processSuccessfulWalletFunding } = require("../services/walletFundingService");
+
 
 
 exports.fundWallet = async (req, res) => {
-    const userId = req.user.id
-    const { amount, reference } = req.body;
-    const fundAmount = Number(amount);
-
-    if (!fundAmount || fundAmount <= 0) {
-        return res.status(400).json({
-            success: false,
-            message: "Amount must be greater than 0"
-        });
-    }
-
-    const txReference = reference || `FUND-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    let pendingTransaction;
 
     try {
-        // Idempotency check: Ensure this Paystack reference hasn't already been credited
-        const existingTx = await Transaction.findOne({ reference: txReference });
-        if (existingTx) {
+        const userId = req.user?.id;
+        const { amount } = req.body;
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Authentication required."
+            });
+        }
+
+        const fundAmount = Number(amount);
+
+        if (
+            !Number.isFinite(fundAmount) ||
+            fundAmount <= 0 ||
+            !Number.isSafeInteger(Math.round(fundAmount * 100)) ||
+            Math.abs(fundAmount * 100 - Math.round(fundAmount * 100)) > 0.000001
+        ) {
             return res.status(400).json({
                 success: false,
-                message: "This transaction reference has already been processed."
+                message: "Enter a valid deposit amount with no more than two decimal places."
             });
         }
 
-        // Try using a session if supported (Atlas/Replica Set), otherwise fall back safely
-        let session = null;
-        try {
-            session = await mongoose.startSession();
-            session.startTransaction();
-        } catch (e) {
-            console.warn("MongoDB sessions not supported on this instance. Proceeding without transaction block.");
-        }
+        const amountInKobo = Math.round(fundAmount * 100);
+        const normalizedAmount = amountInKobo / 100;
 
-        let wallet;
-        if (session) {
-            wallet = await Wallet.findOneAndUpdate(
-                { user: userId },
-                {
-                    $setOnInsert: { user: userId, currency: "NGN" },
-                    $inc: { balance: fundAmount }
-                },
-                { new: true, upsert: true, session }
-            );
+        const requestOrigin = req.get("origin");
 
-            await Transaction.create(
-                [{
-                    user: userId,
-                    type: "wallet_fund",
-                    amount: fundAmount,
-                    reference: txReference,
-                    status: "successful",
-                    description: "Wallet top-up via Paystack"
-                }],
-                { session }
-            );
+        const allowedCallbackOrigins = [
+            process.env.FRONTEND_URL,
+            "http://localhost:5173",
+            "http://127.0.0.1:5173"
+        ].filter(Boolean);
 
-            await session.commitTransaction();
-            session.endSession();
-        } else {
-            // Fallback for standalone DB instances
-            wallet = await Wallet.findOneAndUpdate(
-                { user: userId },
-                {
-                    $setOnInsert: { user: userId, currency: "NGN" },
-                    $inc: { balance: fundAmount }
-                },
-                { new: true, upsert: true }
-            );
+        const callbackOrigin = allowedCallbackOrigins.includes(requestOrigin)
+            ? requestOrigin
+            : process.env.FRONTEND_URL;
 
-            await Transaction.create({
-                user: userId,
-                type: "wallet_fund",
-                amount: fundAmount,
-                reference: txReference,
-                status: "successful",
-                description: "Wallet top-up via Paystack"
+        const callbackUrl = callbackOrigin
+            ? `${callbackOrigin.replace(/\/$/, "")}/wallet`
+            : null;
+
+        const user = await User.findById(userId).select("email isActive");
+
+        if (!user) {
+            return res.status(404).json({
+                success: false,
+                message: "User account not found."
             });
         }
 
-        return res.status(200).json({
+        if (!user.isActive) {
+            return res.status(403).json({
+                success: false,
+                message: "Your account is inactive. Contact support."
+            });
+        }
+
+        const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+        if (!secretKey) {
+            console.error("PAYSTACK_SECRET_KEY is missing.");
+
+            return res.status(500).json({
+                success: false,
+                message: "Payment service is currently unavailable."
+            });
+        }
+
+        const reference = `CRAFTAD-${crypto.randomBytes(16).toString("hex")}`;
+
+        pendingTransaction = await Transaction.create({
+            user: user._id,
+            type: "wallet_fund",
+            amount: normalizedAmount,
+            reference,
+            status: "pending",
+            description: "Paystack Wallet Top-up"
+        });
+
+        const paystackResponse = await fetch(
+            "https://api.paystack.co/transaction/initialize",
+            {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${secretKey}`,
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    email: user.email,
+                    amount: amountInKobo,
+                    currency: "NGN",
+                    reference,
+                    ...(callbackUrl ? { callback_url: callbackUrl } : {}),
+                    metadata: {
+                        userId: user._id.toString(),
+                        purpose: "wallet_funding"
+                    }
+                })
+            }
+        );
+
+        const paystackData = await paystackResponse.json();
+
+        // Only mark a clearly rejected client request as failed.
+        const definiteRejection =
+            paystackResponse.status >= 400 &&
+            paystackResponse.status < 500 &&
+            paystackData?.status === false;
+
+        if (definiteRejection) {
+            await Transaction.updateOne(
+                {
+                    _id: pendingTransaction._id,
+                    status: "pending"
+                },
+                {
+                    $set: { status: "failed" }
+                }
+            );
+
+            return res.status(502).json({
+                success: false,
+                message: paystackData.message || "Unable to initialize payment."
+            });
+        }
+
+        // Network errors, server errors and ambiguous responses must
+        // preserve the pending transaction and return its reference.
+        if (!paystackResponse.ok || !paystackData?.status) {
+            return res.status(202).json({
+                success: false,
+                initializationStatus: "unknown",
+                message:
+                    "Payment initialization could not be confirmed. Keep this reference and contact support if necessary.",
+                data: {
+                    reference,
+                    amount: normalizedAmount,
+                    currency: "NGN",
+                    paymentStatus: "unknown"
+                }
+            });
+        }
+
+        if (!paystackData.data?.authorization_url) {
+            console.error("Paystack returned no authorization URL:", {
+                reference
+            });
+
+            return res.status(202).json({
+                success: false,
+                initializationStatus: "unknown",
+                message:
+                    "Payment initialization could not be confirmed. Keep this reference for support.",
+                data: {
+                    reference,
+                    amount: normalizedAmount,
+                    currency: "NGN",
+                    paymentStatus: "unknown"
+                }
+            });
+        }
+
+        return res.status(201).json({
             success: true,
-            message: "Wallet funded successfully",
-            wallet
+            message: "Payment initialized. Complete payment to fund your wallet.",
+            data: {
+                authorizationUrl: paystackData.data.authorization_url,
+                accessCode: paystackData.data.access_code,
+                reference,
+                amount: normalizedAmount,
+                currency: "NGN"
+            }
         });
 
     } catch (error) {
-        console.error("Fund wallet error:", error);
+        console.error("Wallet funding initialization error:", error);
+
+        if (pendingTransaction) {
+            return res.status(202).json({
+                success: false,
+                initializationStatus: "unknown",
+                message:
+                    "Payment initialization could not be confirmed. Keep this reference for verification or support.",
+                data: {
+                    reference: pendingTransaction.reference,
+                    amount: pendingTransaction.amount,
+                    currency: "NGN",
+                    paymentStatus: "unknown"
+                }
+            });
+        }
+
         return res.status(500).json({
             success: false,
-            message: error.message || "Internal server error during funding"
+            message: "Unable to initialize payment."
+        });
+    }
+};
+exports.verifyWalletFunding = async (req, res) => {
+    try {
+        const userId = req.user?.id;
+        const { reference } = req.body;
+
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Authentication required."
+            });
+        }
+
+        if (
+            typeof reference !== "string" ||
+            !reference.trim() ||
+            reference.length > 100
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid payment reference is required."
+            });
+        }
+
+        // Only the owner of this Craftad transaction can verify it.
+        const transaction = await Transaction.findOne({
+            reference: reference.trim(),
+            type: "wallet_fund",
+            user: userId
+        });
+
+        if (!transaction) {
+            return res.status(404).json({
+                success: false,
+                message: "Wallet funding transaction not found."
+            });
+        }
+
+        if (transaction.status === "successful") {
+            return res.status(200).json({
+                success: true,
+                credited: true,
+                paymentStatus: "successful",
+                message: "This payment has already been credited."
+            });
+        }
+
+        if (transaction.status !== "pending") {
+            return res.status(409).json({
+                success: false,
+                credited: false,
+                paymentStatus: transaction.status,
+                message: "This transaction cannot be verified in its current state."
+            });
+        }
+
+        const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+        if (!secretKey) {
+            console.error("PAYSTACK_SECRET_KEY is missing.");
+
+            return res.status(500).json({
+                success: false,
+                message: "Payment verification is currently unavailable."
+            });
+        }
+
+        const paystackResponse = await fetch(
+            `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference.trim())}`,
+            {
+                method: "GET",
+                headers: {
+                    Authorization: `Bearer ${secretKey}`
+                }
+            }
+        );
+
+        const paystackData = await paystackResponse.json();
+
+        if (!paystackResponse.ok || !paystackData.status) {
+            return res.status(502).json({
+                success: false,
+                message: paystackData.message ||
+                    "Unable to verify payment with Paystack."
+            });
+        }
+
+        const payment = paystackData.data;
+
+        if (payment?.reference !== reference.trim()) {
+            return res.status(502).json({
+                success: false,
+                message: "Paystack returned a different payment reference."
+            });
+        }
+
+        // A pending, failed, or abandoned payment must never credit the wallet.
+        if (payment.status !== "success") {
+            return res.status(200).json({
+                success: true,
+                credited: false,
+                paymentStatus: payment.status || "pending",
+                message: "Paystack has not confirmed this payment as successful."
+            });
+        }
+
+        const result = await processSuccessfulWalletFunding({
+            reference: payment.reference,
+            amount: payment.amount,
+            currency: payment.currency,
+            metadata: payment.metadata
+        });
+
+        if (
+            result.outcome === "credited" ||
+            result.outcome === "already_processed"
+        ) {
+            return res.status(200).json({
+                success: true,
+                credited: true,
+                paymentStatus: "successful",
+                message: "Wallet funding confirmed successfully."
+            });
+        }
+
+        if (result.outcome === "requires_review") {
+            return res.status(200).json({
+                success: true,
+                credited: false,
+                paymentStatus: "requires_review",
+                message: "Payment requires manual review before the wallet can be credited."
+            });
+        }
+
+        return res.status(409).json({
+            success: false,
+            credited: false,
+            paymentStatus: result.status || result.outcome,
+            message: "Wallet funding could not be processed."
+        });
+    } catch (error) {
+        console.error("Wallet funding verification error:", error);
+
+        return res.status(502).json({
+            success: false,
+            message: "Unable to verify payment right now. Please try again."
         });
     }
 };
@@ -261,108 +525,39 @@ exports.addWithdrawalBank = async (req, res) => {
 };
 
 exports.requestWithdrawal = async (req, res) => {
-    const { amount } = req.body;
-
-    // Stop hardcoding req.user.userId!
-    const userId = req.user.id
-
-    if (!userId) {
-        return res.status(401).json({ success: false, message: "Unauthorized" });
-    }
-
-    if (!amount || Number(amount) < 1000) {
-        return res.status(400).json({ success: false, message: "Minimum withdrawal is 1,000 NGN" });
-    }
-
-    const withdrawAmount = Number(amount);
-
-    const session = await mongoose.startSession();
-    session.startTransaction();
-
     try {
-        // 1. Fast read to check if bank is linked
-        const checkWallet = await Wallet.findOne({ user: userId }).session(session);
-        if (!checkWallet) throw new Error("Wallet not found");
-        if (!checkWallet.bankDetails?.recipientCode) throw new Error("Link a bank account first");
+        const userId = req.user?.id;
 
-        // 2. THE ATOMIC LOCK & DEDUCT
-        // This is mathematically immune to race conditions.
-        const wallet = await Wallet.findOneAndUpdate(
-            { user: userId, balance: { $gte: withdrawAmount } },
-            { $inc: { balance: -withdrawAmount } },
-            { session, returnDocument: "after" }
-        );
-
-        if (!wallet) {
-            throw new Error("Insufficient funds in your Craftad wallet");
-        }
-
-        // 3. Create a pending transaction record
-        const transaction = await Transaction.create([{
-            user: userId,
-            amount: withdrawAmount,
-            type: "withdrawal",
-            reference: `WD-${Date.now()}`,
-            status: "pending",
-            description: `Withdrawal to account ${checkWallet.bankDetails.accountNumber}`
-        }], { session });
-
-        // 4. Hit Paystack's Transfer API (Mocked for Dev)
-        let paystackData;
-
-        // If we are just testing, fake a successful Paystack response
-        if (process.env.NODE_ENV !== "production") {
-            paystackData = {
-                status: true,
-                data: {
-                    transfer_code: `TRF_mock_${Date.now()}`,
-                    status: "success",
-                    reference: transaction[0].reference
-                }
-            };
-        } else {
-            // In production, actually hit Paystack
-            const secret = process.env.PAYSTACK_SECRET_KEY;
-            const response = await fetch("https://api.paystack.co/transfer", {
-                method: "POST",
-                headers: {
-                    Authorization: `Bearer ${secret}`,
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    source: "balance",
-                    amount: withdrawAmount * 100,
-                    recipient: checkWallet.bankDetails.recipientCode,
-                    reason: "Craftad Artisan Withdrawal"
-                })
+        if (!userId) {
+            return res.status(401).json({
+                success: false,
+                message: "Authentication required."
             });
-            paystackData = await response.json();
         }
 
-        // 5. Check Paystack Response
-        if (!paystackData.status) {
-            throw new Error(paystackData.message || "Paystack rejected the transfer");
-        }
+        const result = await processWithdrawal({
+            userId,
+            amount: req.body.amount,
+            idempotencyKey: req.get("Idempotency-Key")
+        });
 
-        // 6. Paystack accepted it! Commit DB.
-        await session.commitTransaction();
+        const responseStatus =
+            result.status === "pending" && !result.idempotentReplay
+                ? 202
+                : 200;
 
-        return res.status(200).json({
+        return res.status(responseStatus).json({
             success: true,
-            message: "Withdrawal queued successfully",
-            data: paystackData.data
+            message: result.message,
+            data: result
         });
 
     } catch (error) {
-        // Automatically refunds the atomic deduction if Paystack fails
-        if (session.inTransaction()) await session.abortTransaction();
+        console.error("[Withdrawal Controller]:", error);
 
-        console.error("🚨 Withdrawal Error:", error.message);
-        return res.status(400).json({
+        return res.status(error.statusCode || 500).json({
             success: false,
-            message: error.message
+            message: error.message || "Unable to process withdrawal."
         });
-    } finally {
-        await session.endSession();
     }
 };

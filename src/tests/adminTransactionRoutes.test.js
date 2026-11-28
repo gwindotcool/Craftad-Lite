@@ -58,6 +58,36 @@ describe("Admin Transaction Routes", () => {
     });
 
     describe("GET /api/admin/transactions", () => {
+
+        it("should include ownerless platform fee transactions in admin history", async () => {
+            await Transaction.create({
+                type: "platform_fee",
+                amount: 500,
+                reference: "CRAFTAD-OWNERLESS-FEE",
+                status: "successful",
+                description: "Platform fee collected"
+            });
+
+            const { token } = await createAdmin();
+
+            const response = await request(app)
+                .get("/api/admin/transactions?type=platform_fee")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+            expect(response.body.count).toBe(1);
+
+            expect(response.body.transactions[0]).toMatchObject({
+                type: "platform_fee",
+                amount: 500,
+                reference: "CRAFTAD-OWNERLESS-FEE",
+                status: "successful"
+            });
+
+            expect(response.body.transactions[0]).not.toHaveProperty("user");
+        });
+
         it("rejects unauthenticated requests and ordinary user tokens", async () => {
             const unauthenticatedResponse = await request(app)
                 .get("/api/admin/transactions");

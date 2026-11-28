@@ -1,0 +1,435 @@
+
+const mongoose = require("mongoose");
+const { MongoClient } = mongoose.mongo;
+const { MongoMemoryReplSet } = require("mongodb-memory-server");
+
+const {
+    indexDefinitions,
+    runMigration,
+    validateIndexOptions
+} = require("../scripts/createProductionIndexes");
+
+jest.setTimeout(60000);
+
+describe("Production index migration", () => {
+    let replSet;
+    let client;
+    let database;
+    let uri;
+
+    const DATABASE_NAME = "craftad_Lite_DB";
+
+    async function prepareCollections() {
+        await database.dropDatabase();
+
+        const collectionNames = [
+            ...new Set(indexDefinitions.map(item => item.collection))
+        ];
+
+        for (const name of collectionNames) {
+            await database.createCollection(name);
+        }
+    }
+
+    async function findIndex(collectionName, indexName) {
+        const indexes = await database
+            .collection(collectionName)
+            .listIndexes()
+            .toArray();
+
+        return indexes.find(index => index.name === indexName);
+    }
+
+    beforeAll(async () => {
+        replSet = await MongoMemoryReplSet.create({
+            replSet: { count: 1 }
+        });
+
+        uri = replSet.getUri(DATABASE_NAME);
+
+        client = new MongoClient(uri);
+        await client.connect();
+
+        database = client.db(DATABASE_NAME);
+    });
+
+    beforeEach(async () => {
+        await prepareCollections();
+
+        jest.spyOn(console, "log").mockImplementation(() => {});
+        jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
+
+    afterAll(async () => {
+        if (client) {
+            await client.close();
+        }
+
+        if (replSet) {
+            await replSet.stop();
+        }
+    });
+
+    test("exports all nine expected index definitions", () => {
+        expect(indexDefinitions).toHaveLength(9);
+    });
+    expect(indexDefinitions).toContainEqual({
+        collection: "artisanprofiles",
+        name: "user_1",
+        key: { user: 1 },
+        options: { unique: true }
+    });
+
+    test("dry run reports missing indexes without creating them", async () => {
+        await runMigration({
+            uri,
+            applyChanges: false
+        });
+
+        for (const definition of indexDefinitions) {
+            const index = await findIndex(
+                definition.collection,
+                definition.name
+            );
+
+            expect(index).toBeUndefined();
+        }
+    });
+
+    test("rejects a database name that does not match the expected database", async () => {
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: false,
+                expectedDatabase: "wrong_database"
+            })
+        ).rejects.toThrow("Wrong database");
+    });
+
+    test("creates all nine indexes in apply mode", async () => {
+        await runMigration({
+            uri,
+            applyChanges: true
+        });
+
+        for (const definition of indexDefinitions) {
+            const index = await findIndex(
+                definition.collection,
+                definition.name
+            );
+
+            expect(index).toBeDefined();
+
+            if (definition.options.unique) {
+                expect(index.unique).toBe(true);
+            }
+        }
+    });
+
+    test("accepts existing indexes and safely handles a repeated migration", async () => {
+        await runMigration({
+            uri,
+            applyChanges: true
+        });
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).resolves.toBeUndefined();
+
+        for (const definition of indexDefinitions) {
+            const index = await findIndex(
+                definition.collection,
+                definition.name
+            );
+
+            expect(index).toBeDefined();
+        }
+    });
+
+    test("blocks creation of the wallet unique index when owners are duplicated", async () => {
+        await database.collection("wallets").insertMany([
+            { user: "user-1", balance: 1000 },
+            { user: "user-1", balance: 2000 }
+        ]);
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("Duplicate wallet owners");
+
+        expect(
+            await findIndex("wallets", "user_1")
+        ).toBeUndefined();
+    });
+
+    test("blocks creation of the wallet unique index when an owner is missing", async () => {
+        await database.collection("wallets").insertOne({
+            balance: 1000
+        });
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("wallets with missing or null owners");
+
+        expect(
+            await findIndex("wallets", "user_1")
+        ).toBeUndefined();
+    });
+
+    test("blocks creation of the transaction reference index when references are duplicated", async () => {
+        await database.collection("transactions").insertMany([
+            { user: "user-1", reference: "PAY-123" },
+            { user: "user-2", reference: "PAY-123" }
+        ]);
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("Duplicate transaction references");
+
+        expect(
+            await findIndex("transactions", "reference_1")
+        ).toBeUndefined();
+    });
+
+    test("blocks creation of the transaction reference index when a reference is missing", async () => {
+        await database.collection("transactions").insertOne({
+            user: "user-1"
+        });
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("transactions with missing, null, or empty references");
+
+        expect(
+            await findIndex("transactions", "reference_1")
+        ).toBeUndefined();
+    });
+
+    test("blocks duplicate transaction idempotency keys", async () => {
+        await database.collection("transactions").insertMany([
+            {
+                user: "user-1",
+                type: "wallet_fund",
+                reference: "REF-1",
+                idempotencyKey: "deposit-request-1"
+            },
+            {
+                user: "user-1",
+                type: "wallet_fund",
+                reference: "REF-2",
+                idempotencyKey: "deposit-request-1"
+            }
+        ]);
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("Duplicate (user, type, idempotencyKey)");
+    });
+
+    test("creates no indexes when the final preflight check fails", async () => {
+        await database.collection("transactions").insertMany([
+            {
+                user: "user-1",
+                type: "wallet_fund",
+                reference: "REF-1",
+                idempotencyKey: "duplicate-request"
+            },
+            {
+                user: "user-1",
+                type: "wallet_fund",
+                reference: "REF-2",
+                idempotencyKey: "duplicate-request"
+            }
+        ]);
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow(
+            "Duplicate (user, type, idempotencyKey)"
+        );
+
+        for (const definition of indexDefinitions) {
+            const index = await findIndex(
+                definition.collection,
+                definition.name
+            );
+
+            expect(index).toBeUndefined();
+        }
+    });
+
+    test("blocks duplicate public IDs", async () => {
+        await database.collection("artisanmedias").insertMany([
+            { publicId: "media-123" },
+            { publicId: "media-123" }
+        ]);
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("Duplicate publicId");
+    });
+    test("blocks duplicate review job references", async () => {
+        await database.collection("reviews").insertMany([
+            { job: "job-1" },
+            { job: "job-1" }
+        ]);
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow("Duplicate review job references");
+
+        expect(
+            await findIndex("reviews", "job_1")
+        ).toBeUndefined();
+    });
+
+    test.each([
+        ["missing", {}],
+        ["null", { job: null }]
+    ])(
+        "blocks creation of the unique review job index when a job reference is %s",
+        async (description, review) => {
+            await database.collection("reviews").insertOne(review);
+
+            await expect(
+                runMigration({
+                    uri,
+                    applyChanges: true
+                })
+            ).rejects.toThrow(
+                "reviews with missing or null job references"
+            );
+
+            for (const definition of indexDefinitions) {
+                const index = await findIndex(
+                    definition.collection,
+                    definition.name
+                );
+
+                expect(index).toBeUndefined();
+            }
+        }
+    );
+    test.each([
+        ["missing", {}],
+        ["null", { publicId: null }],
+        ["empty", { publicId: "" }]
+    ])(
+        "blocks creation of the publicId index when a publicId is %s",
+        async (description, media) => {
+            await database.collection("artisanmedias").insertOne(media);
+
+            await expect(
+                runMigration({
+                    uri,
+                    applyChanges: true
+                })
+            ).rejects.toThrow(
+                "artisan media records with missing, null, or empty publicIds"
+            );
+
+            for (const definition of indexDefinitions) {
+                const index = await findIndex(
+                    definition.collection,
+                    definition.name
+                );
+
+                expect(index).toBeUndefined();
+            }
+        }
+    );
+    test("rejects an existing index with incompatible sparse settings", () => {
+        expect(() => validateIndexOptions(
+            {
+                name: "user_1",
+                unique: true,
+                sparse: true
+            },
+            {
+                unique: true
+            }
+        )).toThrow("different sparse settings");
+    });
+
+    test("rejects an existing index with incompatible collation settings", () => {
+        expect(() => validateIndexOptions(
+            {
+                name: "reference_1",
+                unique: true,
+                collation: {
+                    locale: "en",
+                    strength: 2
+                }
+            },
+            {
+                unique: true
+            }
+        )).toThrow("different collation settings");
+    });
+
+    test("accepts matching index options", () => {
+        expect(() => validateIndexOptions(
+            {
+                name: "user_1",
+                unique: true
+            },
+            {
+                unique: true
+            }
+        )).not.toThrow();
+    });
+    test("rejects an existing index with incompatible TTL settings", () => {
+        expect(() => validateIndexOptions(
+            {
+                name: "user_1",
+                unique: true,
+                expireAfterSeconds: 3600
+            },
+            {
+                unique: true
+            }
+        )).toThrow("different TTL settings");
+    });
+
+    test("rejects an existing hidden index when the expected index is visible", () => {
+        expect(() => validateIndexOptions(
+            {
+                name: "user_1",
+                unique: true,
+                hidden: true
+            },
+            {
+                unique: true
+            }
+        )).toThrow("different hidden settings");
+    });
+});

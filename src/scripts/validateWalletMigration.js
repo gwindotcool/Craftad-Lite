@@ -20,6 +20,27 @@ function recordFinding(findingsObj, category, data) {
 function initializeFinding() {
     return { count: 0, samples: [] };
 }
+function toKobo(amount) {
+    if (
+        typeof amount !== "number" ||
+        !Number.isFinite(amount) ||
+        amount < 0
+    ) {
+        return null;
+    }
+
+    const scaledAmount = amount * 100;
+    const roundedAmount = Math.round(scaledAmount);
+
+    if (
+        !Number.isSafeInteger(roundedAmount) ||
+        Math.abs(scaledAmount - roundedAmount) > 0.0000001
+    ) {
+        return null;
+    }
+
+    return roundedAmount;
+}
 
 exports.runValidation = async () => {
     try {
@@ -29,6 +50,7 @@ exports.runValidation = async () => {
         // STATE MANAGEMENT
         // Storing 100,000 user IDs and balances takes ~5-10MB of RAM. Completely safe.
         const validUsers = new Set();
+        const seenWalletOwners = new Set();
         const ledger = new Map(); // userId -> { expectedBalance, actualBalance, walletId }
         const seenTransactionRefs = new Set();
         const seenEscrowRefs = new Set();
@@ -37,6 +59,7 @@ exports.runValidation = async () => {
             wallets: {
                 missingOwner: initializeFinding(),
                 orphanedOwner: initializeFinding(),
+                duplicateOwner: initializeFinding(),
                 invalidBalance: initializeFinding(), // Flags non-integers (must use Kobo/lowest denomination)
                 negativeBalance: initializeFinding(),
                 unsupportedCurrency: initializeFinding(),
@@ -45,10 +68,13 @@ exports.runValidation = async () => {
                 missingReference: initializeFinding(),
                 duplicateReference: initializeFinding(),
                 missingOwner: initializeFinding(),
+                nonCanonicalPlatformFeeOwner: initializeFinding(),
                 orphanedOwner: initializeFinding(),
                 invalidAmount: initializeFinding(),
                 invalidType: initializeFinding(),
                 invalidStatus: initializeFinding(),
+                invalidTransferStatus: initializeFinding(),
+
             },
             escrows: {
                 integrityErrors: initializeFinding(), // Simplified for the example
@@ -66,7 +92,11 @@ exports.runValidation = async () => {
         for await (const user of userCursor) {
             validUsers.add(user._id.toString());
             // Initialize ledger baseline
-            ledger.set(user._id.toString(), { expectedBalance: 0, actualBalance: 0, walletId: null });
+            ledger.set(user._id.toString(), {
+                expectedBalanceKobo: 0,
+                actualBalanceKobo: null,
+                walletId: null
+            });
         }
         console.log(`Cached ${validUsers.size} users.`);
 
@@ -83,37 +113,101 @@ exports.runValidation = async () => {
                 recordFinding(findings.wallets, "missingOwner", { walletId });
                 continue;
             }
+
             if (!validUsers.has(userId)) {
-                recordFinding(findings.wallets, "orphanedOwner", { walletId, userId });
+                recordFinding(findings.wallets, "orphanedOwner", {
+                    walletId,
+                    userId
+                });
                 continue;
             }
 
-            // Financial math check: Ensure balances are strictly integers (e.g., Kobo)
-            if (typeof wallet.balance !== "number" || !Number.isInteger(wallet.balance)) {
-                recordFinding(findings.wallets, "invalidBalance", { walletId, balance: wallet.balance });
-            } else if (wallet.balance < 0) {
-                recordFinding(findings.wallets, "negativeBalance", { walletId, balance: wallet.balance });
+// A user must have exactly one wallet.
+            if (seenWalletOwners.has(userId)) {
+                recordFinding(findings.wallets, "duplicateOwner", {
+                    walletId,
+                    userId
+                });
+
+                // Multiple wallets make this user's actual balance ambiguous.
+                // Do not reconcile this user against whichever wallet happens
+                // to appear last in the database cursor.
+                const userLedger = ledger.get(userId);
+
+                if (userLedger) {
+                    userLedger.actualBalanceKobo = null;
+                    userLedger.walletId = null;
+                }
+
+                continue;
+            }
+
+            seenWalletOwners.add(userId);
+
+// Wallet balances are stored in naira and may contain two decimal places.
+            const balanceKobo = toKobo(wallet.balance);
+
+            if (typeof wallet.balance === "number" && wallet.balance < 0) {
+                recordFinding(findings.wallets, "negativeBalance", {
+                    walletId,
+                    balance: wallet.balance
+                });
+            } else if (balanceKobo === null) {
+                recordFinding(findings.wallets, "invalidBalance", {
+                    walletId,
+                    balance: wallet.balance
+                });
             }
 
             if (wallet.currency !== "NGN") {
-                recordFinding(findings.wallets, "unsupportedCurrency", { walletId, currency: wallet.currency });
+                recordFinding(findings.wallets, "unsupportedCurrency", {
+                    walletId,
+                    currency: wallet.currency
+                });
             }
 
-            // Record actual balance for Phase 4 Reconciliation
+// Store the actual wallet balance for reconciliation.
             const userLedger = ledger.get(userId);
+
             if (userLedger) {
-                userLedger.actualBalance = wallet.balance || 0;
+                userLedger.actualBalanceKobo = balanceKobo;
                 userLedger.walletId = walletId;
-            }
-        }
+            }        }
 
         // ==================================================
         // 3. STREAM TRANSACTIONS (Single Pass + Ledger Math)
         // ==================================================
         console.log("Validating transactions and computing ledger...");
 
-        const validTypes = new Set(["wallet_fund", "withdrawal", "job_payment_escrow", "job_payment_release", "platform_fee", "escrow_refund", "escrow_funded"]);
-        const validStatuses = new Set(["pending", "successful", "failed"]);
+        const validTypes = new Set([
+            "wallet_fund",
+            "withdrawal",
+            "job_payment_escrow",
+            "job_payment_release",
+            "platform_fee",
+            "escrow_refund",
+            "escrow_funded",
+            "withdrawal_refund"
+        ]);
+
+        const validStatuses = new Set([
+            "pending",
+            "successful",
+            "failed",
+            "requires_review"
+        ]);
+
+        const validTransferStatuses = new Set([
+            "pending",
+            "success",
+            "failed",
+            "reversed",
+            "otp",
+            "abandoned",
+            "blocked",
+            "rejected",
+            "received"
+        ]);
 
         const transactionCursor = Transaction.find().cursor();
         for await (const tx of transactionCursor) {
@@ -122,66 +216,128 @@ exports.runValidation = async () => {
 
             // Integrity Checks
             if (!tx.reference) {
-                recordFinding(findings.transactions, "missingReference", { txId });
+                recordFinding(findings.transactions, "missingReference", {txId});
             } else if (seenTransactionRefs.has(tx.reference)) {
-                recordFinding(findings.transactions, "duplicateReference", { txId, reference: tx.reference });
+                recordFinding(findings.transactions, "duplicateReference", {txId, reference: tx.reference});
             } else {
                 seenTransactionRefs.add(tx.reference);
             }
 
-            if (!validTypes.has(tx.type)) recordFinding(findings.transactions, "invalidType", { txId, type: tx.type });
-            if (!validStatuses.has(tx.status)) recordFinding(findings.transactions, "invalidStatus", { txId, status: tx.status });
-
-            if (typeof tx.amount !== "number" || !Number.isInteger(tx.amount) || tx.amount < 0) {
-                recordFinding(findings.transactions, "invalidAmount", { txId, amount: tx.amount });
+            if (!validTypes.has(tx.type)) recordFinding(findings.transactions, "invalidType", {txId, type: tx.type});
+            if (!validStatuses.has(tx.status)) {
+                recordFinding(findings.transactions, "invalidStatus", {
+                    txId,
+                    status: tx.status
+                });
             }
 
+            const transferStatus = tx.paystack?.transferStatus;
+
+            if (
+                transferStatus !== null &&
+                transferStatus !== undefined &&
+                !validTransferStatuses.has(transferStatus)
+            ) {
+                recordFinding(
+                    findings.transactions,
+                    "invalidTransferStatus",
+                    {
+                        txId,
+                        transferStatus
+                    }
+                );
+            }
+            const amountKobo = toKobo(tx.amount);
+
+            if (amountKobo === null) {
+                recordFinding(findings.transactions, "invalidAmount", {
+                    txId,
+                    amount: tx.amount
+                });
+            }
             // Ownership Checks
-            if (!userId) {
-                recordFinding(findings.transactions, "missingOwner", { txId });
+// Platform fees belong to the platform, not an individual user.
+            if (tx.type === "platform_fee") {
+                if (userId) {
+                    if (!validUsers.has(userId)) {
+                        recordFinding(
+                            findings.transactions,
+                            "orphanedOwner",
+                            {txId, userId, type: tx.type}
+                        );
+                    } else {
+                        // Historical records may still have a customer owner.
+                        // Flag them for review without treating them as wallet debits.
+                        recordFinding(
+                            findings.transactions,
+                            "nonCanonicalPlatformFeeOwner",
+                            {txId, userId, reference: tx.reference}
+                        );
+                    }
+                }
+            } else if (!userId) {
+                recordFinding(findings.transactions, "missingOwner", {txId});
             } else if (!validUsers.has(userId)) {
-                recordFinding(findings.transactions, "orphanedOwner", { txId, userId });
+                recordFinding(findings.transactions, "orphanedOwner", {txId, userId});
             }
+            // LEDGER COMPUTATION
+// Withdrawals debit the wallet when requested, not when completed.
+// Other wallet movements are counted only when successful.
+// Platform fees are handled separately in PlatformWallet.
 
-            // LEDGER COMPUTATION (Only successful transactions impact the live balance)
-            if (tx.status === "successful" && validUsers.has(userId) && Number.isInteger(tx.amount)) {
+            if (
+                userId &&
+                validUsers.has(userId) &&
+                amountKobo !== null
+            ) {
                 const userLedger = ledger.get(userId);
 
-                // Adjust based on cash flow direction. 
-                // Double check your specific business logic for these types.
-                switch (tx.type) {
-                    case "wallet_fund":
-                    case "job_payment_release":
-                    case "escrow_refund":
-                        userLedger.expectedBalance += tx.amount;
-                        break;
-                    case "withdrawal":
-                    case "job_payment_escrow":
-                    case "platform_fee":
-                        userLedger.expectedBalance -= tx.amount;
-                        break;
+                if (tx.type === "withdrawal") {
+                    // Pending, processing, successful, failed and reversed
+                    // withdrawals all represent the original wallet debit.
+                    userLedger.expectedBalanceKobo -= amountKobo;
+                } else if (tx.status === "successful") {
+                    switch (tx.type) {
+                        case "wallet_fund":
+                        case "job_payment_release":
+                        case "escrow_refund":
+                        case "withdrawal_refund":
+                            userLedger.expectedBalanceKobo += amountKobo;
+                            break;
+
+                        case "job_payment_escrow":
+                            userLedger.expectedBalanceKobo -= amountKobo;
+                            break;
+
+                        case "platform_fee":
+                        case "escrow_funded":
+                            // These do not create additional user-wallet movements.
+                            break;
+                    }
                 }
             }
         }
 
         // ==================================================
-        // 4. LEDGER RECONCILIATION
-        // ==================================================
+// 4. LEDGER RECONCILIATION
+// ==================================================
         console.log("Reconciling ledger...");
-        let totalMismatches = 0;
 
         for (const [userId, record] of ledger.entries()) {
-            // Skip users who have no wallet yet
+            // Skip users who have no wallet yet.
             if (!record.walletId) continue;
 
-            if (record.expectedBalance !== record.actualBalance) {
-                totalMismatches++;
+            // Do not reconcile an invalid wallet balance.
+            if (record.actualBalanceKobo === null) continue;
+
+            if (record.expectedBalanceKobo !== record.actualBalanceKobo) {
                 recordFinding(findings.ledger, "mismatches", {
                     userId,
                     walletId: record.walletId,
-                    expected: record.expectedBalance,
-                    actual: record.actualBalance,
-                    variance: record.actualBalance - record.expectedBalance
+                    expected: record.expectedBalanceKobo / 100,
+                    actual: record.actualBalanceKobo / 100,
+                    variance:
+                        (record.actualBalanceKobo - record.expectedBalanceKobo) / 100
                 });
             }
         }
@@ -189,9 +345,17 @@ exports.runValidation = async () => {
         console.log(`\n=== VALIDATION REPORT ===`);
         console.log(`Ledger Mismatches: ${findings.ledger.mismatches.count}`);
         console.log(`Transactions with Invalid/Float Amounts: ${findings.transactions.invalidAmount.count}`);
+        console.log(`Transactions with Invalid Status: ${findings.transactions.invalidStatus.count}`);
+        console.log(`Transactions with Invalid Paystack Transfer Status: ${findings.transactions.invalidTransferStatus.count}`);
         console.log(`Duplicate Transaction Refs: ${findings.transactions.duplicateReference.count}`);
+
+        console.log(
+            `Platform Fees with Non-Canonical Owners: ${findings.transactions.nonCanonicalPlatformFeeOwner.count}`
+        );
+
         console.log(`Wallets with Orphaned Users: ${findings.wallets.orphanedOwner.count}`);
         console.log(`(Review returned 'findings' object for sample IDs)`);
+        console.log(`Wallets with Duplicate Owners: ${findings.wallets.duplicateOwner.count}`);
 
         return findings;
 

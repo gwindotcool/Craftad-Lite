@@ -41,6 +41,50 @@ describe("Transaction API integration tests", () => {
     });
 
     describe("GET /api/transactions/my", () => {
+        it("should exclude platform fees, including historical customer-owned records", async () => {
+            await Transaction.create([
+                {
+                    user: user._id,
+                    type: "wallet_fund",
+                    amount: 10000,
+                    reference: "TXN-PERSONAL-FUND",
+                    status: "successful"
+                },
+                {
+                    // Simulates a historical record created by the old implementation.
+                    user: user._id,
+                    type: "platform_fee",
+                    amount: 500,
+                    reference: "TXN-LEGACY-PLATFORM-FEE",
+                    status: "successful"
+                },
+                {
+                    // Simulates a correctly recorded platform fee.
+                    type: "platform_fee",
+                    amount: 500,
+                    reference: "TXN-OWNERLESS-PLATFORM-FEE",
+                    status: "successful"
+                }
+            ]);
+
+            const response = await request(app)
+                .get("/api/transactions/my")
+                .set("Authorization", `Bearer ${token}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.count).toBe(1);
+            expect(response.body.transactions).toHaveLength(1);
+
+            expect(response.body.transactions[0].reference)
+                .toBe("TXN-PERSONAL-FUND");
+
+            expect(
+                response.body.transactions.some(
+                    (transaction) => transaction.type === "platform_fee"
+                )
+            ).toBe(false);
+        });
+
         it("should return only the authenticated user's transactions", async () => {
             await Transaction.create([
                 {

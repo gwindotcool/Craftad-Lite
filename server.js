@@ -2,6 +2,9 @@ const http = require('http');
 const { Server } = require('socket.io'); // Socket.IO Server
 require('dotenv').config();
 const mongoose = require("mongoose");
+// Configure index creation before app.js loads and compiles models.
+mongoose.set('autoIndex', process.env.NODE_ENV !== 'production');
+
 const connectDB = require('./src/config/database');
 const app = require('./app');
 const socketAuth = require('./src/middleware/socketAuth');

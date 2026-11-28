@@ -8,7 +8,9 @@
     "dev": "nodemon server.js",
     "test": "jest --runInBand --detectOpenHandles --forceExit",
     "seed": "node src/scripts/seeder.js",
-    "seed:destroy": "node src/scripts/seeder.js -d"
+    "seed:destroy": "node src/scripts/seeder.js -d",
+    "indexes:check": "node src/scripts/createProductionIndexes.js",
+    "indexes:apply": "node src/scripts/createProductionIndexes.js --apply"
   },
   "private": true,
   "dependencies": {

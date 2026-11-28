@@ -79,63 +79,6 @@ const updateUserStatus = async (req, res) => {
     }
 };
 
-// @desc    Verify or unverify an artisan account
-// @route   PATCH /api/admin/users/:userId/verify
-const verifyArtisan = async (req, res) => {
-    try {
-        const { userId } = req.params;
-        const { isVerified } = req.body; // Expects boolean: true or false
-
-        if (typeof isVerified !== "boolean") {
-            return res.status(400).json({
-                success: false,
-                message: "Please provide a valid boolean value for 'isVerified'"
-            });
-        }
-
-        const user = await User.findById(userId);
-        if (!user) {
-            return res.status(404).json({
-                success: false,
-                message: "User not found"
-            });
-        }
-
-        if (user.role !== "artisan") {
-            return res.status(400).json({
-                success: false,
-                message: "Target user is not an artisan. Verification only applies to artisans."
-            });
-        }
-        if (user.isVerified === isVerified) {
-            return res.status(400).json({
-                success: false,
-                message: `Artisan is already ${isVerified ? "verified" : "unverified"}`
-            });
-        }
-
-        user.isVerified = isVerified;
-        await user.save();
-
-        res.status(200).json({
-            success: true,
-            message: `Artisan account has been ${isVerified ? "verified" : "unverified"} successfully`,
-            user: {
-                id: user._id,
-                email: user.email,
-                fullName: user.fullName,
-                role: user.role,
-                isVerified: user.isVerified
-            }
-        });
-    } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: error.message
-        });
-    }
-};
-
 // @desc    Get platform analytics and summary metrics
 // @route   GET /api/admin/stats
 const getAdminStats = async (req, res) => {
@@ -168,4 +111,4 @@ const getAdminStats = async (req, res) => {
     }
 };
 
-module.exports = { getAllUsers, updateUserStatus, verifyArtisan, getAdminStats };
+module.exports = { getAllUsers, updateUserStatus, getAdminStats };

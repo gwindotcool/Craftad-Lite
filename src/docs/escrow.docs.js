@@ -97,69 +97,6 @@
 
 /**
  * @swagger
- * /api/escrow/fund/{jobId}:
- *   post:
- *     summary: Fund escrow for an accepted job
- *     description: >
- *       Debits the customer's wallet, creates an escrow record, increases the
- *       platform escrow balance, records the funding transaction, and changes
- *       the job status to assigned. The customer must own the job and the job
- *       must have an accepted application. In the normal application-acceptance
- *       flow, escrow is already created when the customer accepts the artisan's
- *       final price offer, so this endpoint may return 409 if that has happened.
- *     tags: [Escrow]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: jobId
- *         required: true
- *         schema:
- *           type: string
- *         description: MongoDB ID of the job
- *     responses:
- *       200:
- *         description: Escrow funded successfully
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/EscrowResponse'
- *       400:
- *         description: Invalid customer or job ID, or invalid funding amount
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/EscrowError'
- *       401:
- *         description: Authentication required
- *       403:
- *         description: The authenticated user does not own the job
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/EscrowError'
- *       404:
- *         description: Job or customer wallet not found
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/EscrowError'
- *       409:
- *         description: Job is not eligible, no accepted application exists, escrow already exists, or wallet balance is insufficient
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/EscrowError'
- *       500:
- *         description: Internal server error while funding escrow
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/EscrowError'
- */
-
-/**
- * @swagger
  * /api/escrow/{id}/release:
  *   patch:
  *     summary: Release held escrow funds to the artisan
@@ -277,14 +214,12 @@
  *   patch:
  *     summary: Resolve a disputed escrow
  *     description: >
- *       Allows an authenticated, active admin to resolve an escrow whose
- *       status is DISPUTED. The accepted resolutions are REFUNDED and
+ *       Allows only an authenticated, active super_admin to resolve an escrow
+ *       whose status is DISPUTED. The accepted resolutions are REFUNDED and
  *       FORCED_RELEASED. REFUNDED credits the customer with the full escrow
  *       amount. FORCED_RELEASED credits the artisan after deducting a 5%
  *       platform fee. The controller records the financial transactions,
  *       updates the platform escrow balance, and records the resolving admin.
- *       The route currently uses protectAdmin without restrictTo, so it does
- *       not enforce a super_admin-only role restriction.
  *     tags: [Escrow]
  *     security:
  *       - bearerAuth: []
@@ -316,6 +251,8 @@
  *               $ref: '#/components/schemas/EscrowError'
  *       401:
  *         description: Admin authentication failed or admin account is inactive
+ *       403:
+ *         description: Super admin permission required
  *       404:
  *         description: Escrow record not found
  *         content:
