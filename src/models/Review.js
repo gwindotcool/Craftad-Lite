@@ -11,7 +11,8 @@ const reviewSchema = new mongoose.Schema(
         artisan: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "User",
-            required: true
+            required: true,
+            index: true
         },
 
         job: {

@@ -88,6 +88,237 @@ describe("Artisan Profile API integration tests", () => {
 
             expect(response.status).toBe(401);
         });
+
+        it.each([
+            [
+                "reject non-array skills",
+                { skills: "Plumbing" },
+                "Skills must be provided as an array."
+            ],
+            [
+                "reject more than 20 skills",
+                { skills: Array.from({ length: 21 }, (_, i) => `Skill ${i}`) },
+                "You cannot provide more than 20 skills."
+            ],
+            [
+                "reject duplicate skills regardless of case",
+                { skills: ["Plumbing", "plumbing"] },
+                "Duplicate skills are not allowed."
+            ],
+            [
+                "reject negative experience",
+                { yearsOfExperience: -1 },
+                "Years of experience must be a whole number between 0 and 60."
+            ],
+            [
+                "reject decimal experience",
+                { yearsOfExperience: 2.5 },
+                "Years of experience must be a whole number between 0 and 60."
+            ],
+            [
+                "reject experience above 60",
+                { yearsOfExperience: 61 },
+                "Years of experience must be a whole number between 0 and 60."
+            ],
+            [
+                "reject string experience",
+                { yearsOfExperience: "5" },
+                "Years of experience must be a whole number between 0 and 60."
+            ],
+            [
+                "reject non-string biography",
+                { bio: 123 },
+                "Biography must be a string of no more than 1000 characters."
+            ],
+            [
+                "reject biography longer than 1000 characters",
+                { bio: "a".repeat(1001) },
+                "Biography must be a string of no more than 1000 characters."
+            ]
+        ])("should %s", async (description, invalidFields, expectedMessage) => {
+            const response = await request(app)
+                .post("/api/artisans/create")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    ...validProfileData,
+                    ...invalidFields
+                });
+
+            expect(response.status).toBe(400);
+            expect(response.body.success).toBe(false);
+            expect(response.body.message).toBe(expectedMessage);
+
+            const savedProfile = await ArtisanProfile.findOne({
+                user: artisan._id
+            });
+
+            expect(savedProfile).toBeNull();
+        });
+
+        it("should trim whitespace from valid skills and biography", async () => {
+            const response = await request(app)
+                .post("/api/artisans/create")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    ...validProfileData,
+                    skills: ["  Plumbing  ", " Pipe installation "],
+                    bio: "  Experienced plumbing artisan  "
+                });
+
+            expect(response.status).toBe(201);
+            expect(response.body.profile.skills).toEqual([
+                "Plumbing",
+                "Pipe installation"
+            ]);
+            expect(response.body.profile.bio).toBe(
+                "Experienced plumbing artisan"
+            );
+        });
+
+        it.each([
+            [
+                "reject non-array service areas",
+                { serviceAreas: "Ibadan" },
+                "Provide an array containing no more than 20 service areas."
+            ],
+            [
+                "reject more than 20 service areas",
+                {
+                    serviceAreas: Array.from(
+                        { length: 21 },
+                        (_, i) => `Area ${i}`
+                    )
+                },
+                "Provide an array containing no more than 20 service areas."
+            ],
+            [
+                "reject duplicate service areas regardless of case",
+                { serviceAreas: ["Ibadan", "ibadan"] },
+                "Duplicate service areas are not allowed."
+            ],
+            [
+                "reject empty service area names",
+                { serviceAreas: [""] },
+                "Each service area must contain between 1 and 100 characters."
+            ],
+            [
+                "reject service area names longer than 100 characters",
+                { serviceAreas: ["A".repeat(101)] },
+                "Each service area must contain between 1 and 100 characters."
+            ],
+            [
+                "reject service radius below 1",
+                { serviceRadiusKm: 0 },
+                "Service radius must be a number between 1 and 200 kilometres."
+            ],
+            [
+                "reject service radius above 200",
+                { serviceRadiusKm: 201 },
+                "Service radius must be a number between 1 and 200 kilometres."
+            ],
+            [
+                "reject string service radius",
+                { serviceRadiusKm: "15" },
+                "Service radius must be a number between 1 and 200 kilometres."
+            ],
+            [
+                "reject invalid GeoJSON type",
+                {
+                    location: {
+                        type: "Polygon",
+                        coordinates: [3.947, 7.377]
+                    }
+                },
+                "Location must be a GeoJSON Point with [longitude, latitude]."
+            ],
+            [
+                "reject invalid coordinate count",
+                {
+                    location: {
+                        type: "Point",
+                        coordinates: [3.947]
+                    }
+                },
+                "Location must be a GeoJSON Point with [longitude, latitude]."
+            ],
+            [
+                "reject longitude outside valid range",
+                {
+                    location: {
+                        type: "Point",
+                        coordinates: [181, 7.377]
+                    }
+                },
+                "Location coordinates must contain a valid longitude and latitude."
+            ],
+            [
+                "reject latitude outside valid range",
+                {
+                    location: {
+                        type: "Point",
+                        coordinates: [3.947, 91]
+                    }
+                },
+                "Location coordinates must contain a valid longitude and latitude."
+            ],
+            [
+                "reject non-numeric coordinates",
+                {
+                    location: {
+                        type: "Point",
+                        coordinates: ["3.947", 7.377]
+                    }
+                },
+                "Location coordinates must contain a valid longitude and latitude."
+            ]
+        ])("should %s", async (description, invalidFields, expectedMessage) => {
+            const response = await request(app)
+                .post("/api/artisans/create")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    ...validProfileData,
+                    ...invalidFields
+                });
+
+            expect(response.status).toBe(400);
+            expect(response.body.success).toBe(false);
+            expect(response.body.message).toBe(expectedMessage);
+
+            const savedProfile = await ArtisanProfile.findOne({
+                user: artisan._id
+            });
+
+            expect(savedProfile).toBeNull();
+        });
+
+        it.each([
+            ["tier", "elite"],
+            ["ratingAverage", 5],
+            ["totalJobsCompleted", 100],
+            ["totalReviews", 100],
+            ["portfolioMediaCount", 10],
+            ["isPublic", true]
+        ])("should reject attempts to set protected field %s", async (field, value) => {
+            const response = await request(app)
+                .post("/api/artisans/create")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    ...validProfileData,
+                    [field]: value
+                });
+
+            expect(response.status).toBe(400);
+            expect(response.body.success).toBe(false);
+            expect(response.body.message).toContain(
+                `Unsupported profile field(s): ${field}`
+            );
+
+            const savedProfile = await ArtisanProfile.findOne({
+                user: artisan._id
+            });
+
+            expect(savedProfile).toBeNull();
+        });
     });
 
     describe("GET /api/artisans/me", () => {
@@ -166,6 +397,82 @@ describe("Artisan Profile API integration tests", () => {
                 "At least one skill is required"
             );
         });
+
+        it.each([
+            ["tier", "elite"],
+            ["ratingAverage", 5],
+            ["totalJobsCompleted", 100],
+            ["totalReviews", 100],
+            ["portfolioMediaCount", 10],
+            ["isPublic", true]
+        ])("should reject attempts to modify protected field %s", async (field, value) => {
+            const response = await request(app)
+                .patch("/api/artisans/update")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    [field]: value
+                });
+
+            expect(response.status).toBe(400);
+            expect(response.body.success).toBe(false);
+            expect(response.body.message).toContain(
+                `Unsupported profile field(s): ${field}`
+            );
+
+            const savedProfile = await ArtisanProfile.findOne({
+                user: artisan._id
+            });
+
+            expect(savedProfile.tier).toBe("starter");
+            expect(savedProfile.ratingAverage).toBe(0);
+            expect(savedProfile.totalJobsCompleted).toBe(0);
+            expect(savedProfile.totalReviews).toBe(0);
+            expect(savedProfile.portfolioMediaCount).toBe(0);
+            expect(savedProfile.isPublic).toBe(false);
+        });
+
+        it("should reject an empty update body", async () => {
+            const response = await request(app)
+                .patch("/api/artisans/update")
+                .set("Authorization", `Bearer ${token}`)
+                .send({});
+
+            expect(response.status).toBe(400);
+            expect(response.body.success).toBe(false);
+            expect(response.body.message).toBe(
+                "Provide at least one profile field to update."
+            );
+        });
+
+        it("should preserve existing fields when performing a partial update", async () => {
+            const response = await request(app)
+                .patch("/api/artisans/update")
+                .set("Authorization", `Bearer ${token}`)
+                .send({
+                    bio: "Updated plumbing biography"
+                });
+
+            expect(response.status).toBe(200);
+
+            const savedProfile = await ArtisanProfile.findOne({
+                user: artisan._id
+            });
+
+            expect(savedProfile.bio).toBe(
+                "Updated plumbing biography"
+            );
+            expect(savedProfile.skills).toEqual(
+                validProfileData.skills
+            );
+            expect(savedProfile.yearsOfExperience).toBe(3);
+            expect(savedProfile.serviceAreas).toEqual(["Ibadan"]);
+            expect(savedProfile.serviceRadiusKm).toBe(15);
+            expect(savedProfile.location.coordinates).toEqual([
+                3.947,
+                7.377
+            ]);
+        });
+
     });
 
     describe("Artisan role protection", () => {

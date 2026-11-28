@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const Review = require("../models/Review");
 const Job = require("../models/Job");
 const ArtisanProfile = require("../models/ArtisanProfile");
+const {recalculateArtisanTier} = require("../services/artisanTierService");
 
 exports.createReview = async (req, res) => {
     const userId = req.user.id;
@@ -74,6 +75,20 @@ exports.createReview = async (req, res) => {
             });
         }
 
+// 4. Verify that this job has a genuine, customer-authorized payout.
+        if (
+            job.verifiedWork?.isVerified !== true ||
+            !job.verifiedWork?.escrow ||
+            !job.verifiedWork?.payoutTransaction
+        ) {
+            await session.abortTransaction();
+
+            return res.status(400).json({
+                success: false,
+                message: "This job must have a verified payout before leaving a review"
+            });
+        }
+
         // 4. Verify that an artisan was assigned.
         if (!job.assignedArtisan) {
             await session.abortTransaction();
@@ -124,20 +139,18 @@ exports.createReview = async (req, res) => {
             { session }
         );
 
-        // 8. Update the artisan's average rating.
-        const totalRating =
-            artisanProfile.ratingAverage * artisanProfile.totalReviews;
+        // 8. Recalculate actual review metrics and artisan tier.
+// The newly created review is visible inside this transaction.
+        const updatedProfile = await recalculateArtisanTier({
+            artisanUserId: artisanProfile.user,
+            session
+        });
 
-        artisanProfile.totalReviews += 1;
-
-        artisanProfile.ratingAverage = Number(
-            (
-                (totalRating + rating) /
-                artisanProfile.totalReviews
-            ).toFixed(2)
-        );
-
-        await artisanProfile.save({ session });
+        if (!updatedProfile) {
+            throw new Error(
+                "Unable to recalculate artisan performance and tier."
+            );
+        }
 
         // 9. Commit the review and rating update together.
         await session.commitTransaction();

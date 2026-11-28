@@ -315,3 +315,241 @@
  *       500:
  *         description: Internal server error or database validation error.
  */
+
+/**
+ * @swagger
+ * components:
+ *   schemas:
+ *
+ *     PublicArtisanPortfolioImage:
+ *       type: object
+ *       properties:
+ *         id:
+ *           type: string
+ *         url:
+ *           type: string
+ *           format: uri
+ *         caption:
+ *           type: string
+ *         position:
+ *           type: number
+ *         uploadedAt:
+ *           type: string
+ *           format: date-time
+ *
+ *     PublicArtisanReview:
+ *       type: object
+ *       properties:
+ *         id:
+ *           type: string
+ *         rating:
+ *           type: number
+ *           minimum: 1
+ *           maximum: 5
+ *         comment:
+ *           type: string
+ *         createdAt:
+ *           type: string
+ *           format: date-time
+ *         reviewer:
+ *           type: string
+ *           example: Customer
+ *
+ *     PublicArtisan:
+ *       type: object
+ *       properties:
+ *         artisanId:
+ *           type: string
+ *         displayName:
+ *           type: string
+ *         skills:
+ *           type: array
+ *           items:
+ *             type: string
+ *         yearsOfExperience:
+ *           type: number
+ *         bio:
+ *           type: string
+ *         serviceAreas:
+ *           type: array
+ *           items:
+ *             type: string
+ *         serviceRadiusKm:
+ *           type: number
+ *         ratingAverage:
+ *           type: number
+ *         totalReviews:
+ *           type: number
+ *         totalJobsCompleted:
+ *           type: number
+ *           description: Number of verified completed jobs.
+ *         tier:
+ *           type: string
+ *         portfolio:
+ *           type: array
+ *           maxItems: 3
+ *           items:
+ *             $ref: "#/components/schemas/PublicArtisanPortfolioImage"
+ *
+ *     PublicArtisanDetail:
+ *       allOf:
+ *         - $ref: "#/components/schemas/PublicArtisan"
+ *         - type: object
+ *           properties:
+ *             reviews:
+ *               type: array
+ *               items:
+ *                 $ref: "#/components/schemas/PublicArtisanReview"
+ *             portfolio:
+ *               type: array
+ *               items:
+ *                 $ref: "#/components/schemas/PublicArtisanPortfolioImage"
+ *
+ *     UpdateArtisanVisibilityRequest:
+ *       type: object
+ *       required:
+ *         - isPublic
+ *       additionalProperties: false
+ *       properties:
+ *         isPublic:
+ *           type: boolean
+ *           example: true
+ */
+
+/**
+ * @swagger
+ * /api/artisans/public:
+ *   get:
+ *     summary: Discover public artisans
+ *     description: Returns active artisans who have opted into public profile visibility. Supports pagination and optional skill and service-area filters. Private account information is excluded.
+ *     tags: [Artisan]
+ *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           default: 1
+ *         description: Page number.
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 50
+ *           default: 20
+ *         description: Number of artisans per page.
+ *       - in: query
+ *         name: skill
+ *         schema:
+ *           type: string
+ *         description: Filter artisans by skill.
+ *       - in: query
+ *         name: area
+ *         schema:
+ *           type: string
+ *         description: Filter artisans by service area.
+ *     responses:
+ *       200:
+ *         description: Public artisans retrieved successfully.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                   example: true
+ *                 artisans:
+ *                   type: array
+ *                   items:
+ *                     $ref: "#/components/schemas/PublicArtisan"
+ *                 pagination:
+ *                   type: object
+ *                   properties:
+ *                     page:
+ *                       type: integer
+ *                     limit:
+ *                       type: integer
+ *                     total:
+ *                       type: integer
+ *                     totalPages:
+ *                       type: integer
+ *       500:
+ *         description: Unable to retrieve public artisans.
+ */
+
+/**
+ * @swagger
+ * /api/artisans/public/{artisanId}:
+ *   get:
+ *     summary: Get a public artisan profile
+ *     description: Returns the public profile, portfolio, and recent customer reviews of an active artisan who has enabled public visibility.
+ *     tags: [Artisan]
+ *     parameters:
+ *       - in: path
+ *         name: artisanId
+ *         required: true
+ *         schema:
+ *           type: string
+ *         description: Artisan user ID.
+ *     responses:
+ *       200:
+ *         description: Public artisan profile retrieved successfully.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                   example: true
+ *                 artisan:
+ *                   $ref: "#/components/schemas/PublicArtisanDetail"
+ *       404:
+ *         description: Public artisan profile not found.
+ *       500:
+ *         description: Unable to retrieve artisan profile.
+ */
+
+/**
+ * @swagger
+ * /api/artisans/me/visibility:
+ *   patch:
+ *     summary: Update public profile visibility
+ *     description: Allows an authenticated artisan to enable or disable public visibility. Only the isPublic field is accepted.
+ *     tags: [Artisan]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             $ref: "#/components/schemas/UpdateArtisanVisibilityRequest"
+ *     responses:
+ *       200:
+ *         description: Public profile visibility updated successfully.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                   example: true
+ *                 message:
+ *                   type: string
+ *                 isPublic:
+ *                   type: boolean
+ *       400:
+ *         description: Invalid request. Only a Boolean isPublic field is accepted.
+ *       401:
+ *         description: Authentication required.
+ *       403:
+ *         description: Only authenticated artisans can update visibility.
+ *       404:
+ *         description: Artisan profile not found.
+ *       500:
+ *         description: Unable to update public profile visibility.
+ */

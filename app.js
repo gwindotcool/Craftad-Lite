@@ -20,6 +20,7 @@ const webhookRoute = require("./src/routes/webhookRoute");
 const chatRoutes = require("./src/routes/chatRoutes");
 const adminAuthRoutes = require("./src/routes/adminAuthRoutes");
 const adminUserRoutes = require("./src/routes/adminUserRoutes");
+const adminVerificationRoutes = require("./src/routes/adminVerificationRoutes");
 const adminEscrowRoutes = require("./src/routes/adminEscrowRoutes");
 const adminTransactionRoutes = require("./src/routes/adminTransactionRoutes");
 const escrowRoutes = require("./src/routes/escrowRoutes");
@@ -98,6 +99,7 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 // 6. STANDARD API ROUTES
 app.use("/api/admin/auth", adminAuthRoutes);
 app.use("/api/admin/users", adminUserRoutes);
+app.use("/api/admin/verification", adminVerificationRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/artisans", artisanRoutes);
 app.use("/api/job", jobRoutes);

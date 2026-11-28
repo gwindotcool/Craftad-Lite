@@ -76,7 +76,35 @@ const artisanProfileSchema = new mongoose.Schema(
             type: Number,
             default: 0,
             min: 0
-        }
+        },
+
+        tier: {
+            type: String,
+            enum: [
+                "starter",
+                "developing_professional",
+                "professional",
+                "elite"
+            ],
+            default: "starter",
+            index: true
+        },
+
+        tierUpdatedAt: {
+            type: Date,
+            default: null
+        },
+        isPublic: {
+            type: Boolean,
+            default: false,
+            index: true
+        },
+        portfolioMediaCount: {
+            type: Number,
+            default: 0,
+            min: 0,
+            max: 10
+        },
     },
     {
         timestamps: true

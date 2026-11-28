@@ -12,11 +12,11 @@ const mongoose = require("mongoose");
 const Admin = require("../models/Admin");
 const User = require("../models/User");
 const Job = require("../models/Job");
-const Application = require("../models/Application");
 const Wallet = require("../models/Wallet");
 const PlatformWallet = require("../models/PlatformWallet");
 const Escrow = require("../models/Escrow");
 const Transaction = require("../models/Transaction");
+const ArtisanProfile = require("../models/ArtisanProfile");
 
 const INITIAL_BALANCE = 100000;
 const FUNDING_AMOUNT = 20000;
@@ -33,81 +33,6 @@ const generateToken = (id, role) =>
 const authenticatedRequest = (method, url, token) =>
     request(app)[method](url).set("Authorization", `Bearer ${token}`);
 
-const fundJob = (jobId, token) =>
-    authenticatedRequest("post", `/api/escrow/fund/${jobId}`, token);
-
-// Read all records affected by funding.
-const getFundingState = async (jobId, clientId) => {
-    const [
-        clientWallet,
-        platformWallet,
-        escrow,
-        transaction,
-        job
-    ] = await Promise.all([
-        Wallet.findOne({ user: clientId }),
-        PlatformWallet.findOne({ key: "main" }),
-        Escrow.findOne({ job: jobId }),
-        Transaction.findOne({
-            job: jobId,
-            type: "escrow_funded"
-        }),
-        Job.findById(jobId)
-    ]);
-
-    return {
-        clientWallet,
-        platformWallet,
-        escrow,
-        transaction,
-        job
-    };
-};
-
-// Shared assertions for failed funding transactions.
-const expectFundingRollback = async (jobId, clientId) => {
-    const state = await getFundingState(jobId, clientId);
-
-    expect(state.clientWallet.balance).toBe(INITIAL_BALANCE);
-    expect(state.escrow).toBeNull();
-    expect(state.platformWallet).toBeNull();
-    expect(state.transaction).toBeNull();
-    expect(state.job.status).toBe("open");
-};
-
-// Suppress expected server-error logs in tests that deliberately
-// simulate a failed database operation.
-const suppressConsoleError = () =>
-    jest.spyOn(console, "error").mockImplementation(() => {});
-
-// Create another valid job and accepted application for concurrency tests.
-const createAcceptedJob = async ({
-                                     clientId,
-                                     artisanId,
-                                     title,
-                                     price
-                                 }) => {
-    const job = await Job.create({
-        customer: clientId,
-        title,
-        description: "Concurrent funding test",
-        category: "plumber",
-        budget: price,
-        location: "Lagos",
-        status: "open"
-    });
-
-    await Application.create({
-        job: job._id,
-        artisan: artisanId,
-        message: "I will do it.",
-        proposedPrice: price,
-        status: "accepted"
-    });
-
-    return job;
-};
-
 describe("Escrow & Dispute Financial Engine", () => {
     let client;
     let artisan;
@@ -119,6 +44,7 @@ describe("Escrow & Dispute Financial Engine", () => {
     let happyJob;
     let disputeJob;
     let disputeEscrowId;
+    let artisanProfile;
 
     beforeEach(async () => {
         client = await User.create({
@@ -133,6 +59,18 @@ describe("Escrow & Dispute Financial Engine", () => {
             email: "artisan@test.com",
             password: "password",
             role: "artisan"
+        });
+
+        artisanProfile = await ArtisanProfile.create({
+            user: artisan._id,
+            skills: ["plumbing", "electrical"],
+            yearsOfExperience: 2,
+            bio: "Test artisan profile",
+            serviceAreas: ["Lagos"],
+            location: {
+                type: "Point",
+                coordinates: [3.3792, 6.5244]
+            }
         });
 
         admin = await Admin.create({
@@ -155,11 +93,13 @@ describe("Escrow & Dispute Financial Engine", () => {
         happyJob = await Job.create({
             customer: client._id,
             title: "Smooth",
-            description: "Job 1",
+            description: "Completed job for escrow release test",
             category: "plumber",
             budget: FUNDING_AMOUNT,
+            agreedPrice: FUNDING_AMOUNT,
             location: "Lagos",
-            status: "open"
+            status: "completed",
+            assignedArtisan: artisanProfile._id
         });
 
         disputeJob = await Job.create({
@@ -171,284 +111,53 @@ describe("Escrow & Dispute Financial Engine", () => {
             location: "Lagos",
             status: "open"
         });
-
-        await Application.create({
-            job: happyJob._id,
-            artisan: artisan._id,
-            message: "I will do it.",
-            proposedPrice: FUNDING_AMOUNT,
-            status: "accepted"
-        });
-
-        await Application.create({
-            job: disputeJob._id,
-            artisan: artisan._id,
-            message: "I will try.",
-            proposedPrice: DISPUTE_AMOUNT,
-            status: "accepted"
-        });
-    });
-
-    describe("1. Funding the Escrow", () => {
-        it("should atomically debit the client, create escrow, and record the funding transaction", async () => {
-            const res = await fundJob(happyJob._id, clientToken);
-
-            if (res.statusCode !== 200) {
-                console.error("Fund Escrow Error:", res.body);
-            }
-
-            expect(res.statusCode).toBe(200);
-            expect(res.body.success).toBe(true);
-
-            const state = await getFundingState(
-                happyJob._id,
-                client._id
-            );
-
-            expect(state.clientWallet.balance).toBe(80000);
-            expect(state.platformWallet.escrowBalance).toBe(FUNDING_AMOUNT);
-
-            expect(state.escrow).not.toBeNull();
-            expect(state.escrow.client.toString()).toBe(client._id.toString());
-            expect(state.escrow.artisan.toString()).toBe(artisan._id.toString());
-            expect(state.escrow.job.toString()).toBe(happyJob._id.toString());
-            expect(state.escrow.amount).toBe(FUNDING_AMOUNT);
-            expect(state.escrow.escrowStatus).toBe("HELD");
-            expect(state.escrow.paymentStatus).toBe("paid");
-
-            expect(state.transaction).not.toBeNull();
-            expect(state.transaction.amount).toBe(FUNDING_AMOUNT);
-            expect(state.transaction.status).toBe("successful");
-
-            expect(state.job.status).toBe("assigned");
-        });
-
-        it("should roll back every funding change if transaction creation fails", async () => {
-            const consoleErrorSpy = suppressConsoleError();
-
-            const transactionCreateSpy = jest
-                .spyOn(Transaction, "create")
-                .mockRejectedValueOnce(
-                    new Error("Simulated transaction ledger failure")
-                );
-
-            let res;
-
-            try {
-                res = await fundJob(happyJob._id, clientToken);
-
-                expect(transactionCreateSpy).toHaveBeenCalled();
-            } finally {
-                transactionCreateSpy.mockRestore();
-                consoleErrorSpy.mockRestore();
-            }
-
-            expect(res.statusCode).toBe(500);
-            expect(res.body.success).toBe(false);
-
-            await expectFundingRollback(
-                happyJob._id,
-                client._id
-            );
-        });
-
-        it("should roll back all funding changes if Escrow.create() fails", async () => {
-            const consoleErrorSpy = suppressConsoleError();
-
-            const escrowCreateSpy = jest
-                .spyOn(Escrow, "create")
-                .mockRejectedValueOnce(
-                    new Error("Simulated escrow creation failure")
-                );
-
-            let res;
-
-            try {
-                res = await fundJob(happyJob._id, clientToken);
-
-                expect(escrowCreateSpy).toHaveBeenCalled();
-            } finally {
-                escrowCreateSpy.mockRestore();
-                consoleErrorSpy.mockRestore();
-            }
-
-            expect(res.statusCode).toBe(500);
-            expect(res.body.success).toBe(false);
-
-            await expectFundingRollback(
-                happyJob._id,
-                client._id
-            );
-        });
-
-        it("should prevent duplicate funding when two requests happen concurrently", async () => {
-            const responses = await Promise.all([
-                fundJob(happyJob._id, clientToken),
-                fundJob(happyJob._id, clientToken)
-            ]);
-
-            const successfulResponses = responses.filter(
-                response => response.statusCode === 200
-            );
-
-            const failedResponses = responses.filter(
-                response => response.statusCode !== 200
-            );
-
-            expect(successfulResponses).toHaveLength(1);
-            expect(failedResponses).toHaveLength(1);
-
-            expect(failedResponses[0].statusCode).toBe(409);
-            expect(failedResponses[0].body.success).toBe(false);
-
-            const state = await getFundingState(
-                happyJob._id,
-                client._id
-            );
-
-            expect(state.clientWallet.balance).toBe(80000);
-            expect(state.escrow).not.toBeNull();
-            expect(state.platformWallet.escrowBalance).toBe(FUNDING_AMOUNT);
-            expect(state.transaction).not.toBeNull();
-            expect(state.job.status).toBe("assigned");
-
-            const escrowCount = await Escrow.countDocuments({
-                job: happyJob._id
-            });
-
-            const transactionCount = await Transaction.countDocuments({
-                job: happyJob._id,
-                type: "escrow_funded"
-            });
-
-            expect(escrowCount).toBe(1);
-            expect(transactionCount).toBe(1);
-        });
-
-        it("should prevent two different jobs from overspending the same customer wallet concurrently", async () => {
-            const availableBalance = 20000;
-            const jobPrice = 15000;
-
-            await Wallet.findOneAndUpdate(
-                { user: client._id },
-                { $set: { balance: availableBalance } }
-            );
-
-            happyJob.budget = jobPrice;
-            await happyJob.save();
-
-            const firstApplication = await Application.findOne({
-                job: happyJob._id,
-                status: "accepted"
-            });
-
-            expect(firstApplication).toBeTruthy();
-
-            firstApplication.proposedPrice = jobPrice;
-            await firstApplication.save();
-
-            const secondJob = await createAcceptedJob({
-                clientId: client._id,
-                artisanId: artisan._id,
-                title: "Second concurrent funding test job",
-                price: jobPrice
-            });
-
-            const responses = await Promise.all([
-                fundJob(happyJob._id, clientToken),
-                fundJob(secondJob._id, clientToken)
-            ]);
-
-            const successfulResponses = responses.filter(
-                response => response.statusCode === 200
-            );
-
-            const failedResponses = responses.filter(
-                response => response.statusCode !== 200
-            );
-
-            expect(successfulResponses).toHaveLength(1);
-            expect(failedResponses).toHaveLength(1);
-
-            expect(failedResponses[0].statusCode).toBe(409);
-            expect(failedResponses[0].body.success).toBe(false);
-            expect(failedResponses[0].body.message).toMatch(
-                /Insufficient wallet balance/i
-            );
-
-            const updatedWallet = await Wallet.findOne({
-                user: client._id
-            });
-
-            expect(updatedWallet.balance).toBe(5000);
-
-            const jobIds = [happyJob._id, secondJob._id];
-
-            const escrows = await Escrow.find({
-                job: { $in: jobIds }
-            });
-
-            expect(escrows).toHaveLength(1);
-            expect(escrows[0].amount).toBe(jobPrice);
-            expect(escrows[0].escrowStatus).toBe("HELD");
-            expect(escrows[0].paymentStatus).toBe("paid");
-
-            const platformWallet = await PlatformWallet.findOne({
-                key: "main"
-            });
-
-            expect(platformWallet.escrowBalance).toBe(jobPrice);
-
-            const fundingTransactions = await Transaction.find({
-                job: { $in: jobIds },
-                type: "escrow_funded"
-            });
-
-            expect(fundingTransactions).toHaveLength(1);
-            expect(fundingTransactions[0].amount).toBe(jobPrice);
-            expect(fundingTransactions[0].status).toBe("successful");
-
-            const updatedJobs = await Job.find({
-                _id: { $in: jobIds }
-            });
-
-            const assignedJobs = updatedJobs.filter(
-                job => job.status === "assigned"
-            );
-
-            const openJobs = updatedJobs.filter(
-                job => job.status === "open"
-            );
-
-            expect(assignedJobs).toHaveLength(1);
-            expect(openJobs).toHaveLength(1);
-        });
     });
 
     describe("2. Releasing the Escrow (Happy Path)", () => {
-        it("should pay the artisan and take a 5% platform fee", async () => {
-            const fundRes = await fundJob(
-                happyJob._id,
-                clientToken
+        it("should release escrow, pay the artisan, record the platform fee, and mark verified work exactly once", async () => {
+            // 1. Simulate the funding state created by application acceptance.
+            await Wallet.findOneAndUpdate(
+                { user: client._id },
+                { $inc: { balance: -FUNDING_AMOUNT } }
             );
 
-            if (fundRes.statusCode !== 200) {
-                console.error("Fund Escrow Error:", fundRes.body);
-            }
+            await PlatformWallet.create({
+                key: "main",
+                escrowBalance: FUNDING_AMOUNT
+            });
 
-            expect(fundRes.statusCode).toBe(200);
+            const escrow = await Escrow.create({
+                job: happyJob._id,
+                client: client._id,
+                artisan: artisan._id,
+                amount: FUNDING_AMOUNT,
+                reference: `ESC-TEST-${new mongoose.Types.ObjectId()}`,
+                paymentStatus: "paid",
+                escrowStatus: "HELD"
+            });
 
-            const happyEscrowId = fundRes.body.escrow._id;
+            // 2. Record the original customer escrow funding transaction.
+            await Transaction.create({
+                user: client._id,
+                job: happyJob._id,
+                amount: FUNDING_AMOUNT,
+                type: "job_payment_escrow",
+                status: "successful",
+                reference: `FUND-TEST-${new mongoose.Types.ObjectId()}`,
+                description: "Escrow funded during application acceptance"
+            });
 
-            await Wallet.create({
+            // 3. Create the artisan's wallet.
+            const artisanWalletBefore = await Wallet.create({
                 user: artisan._id,
                 balance: 0,
                 currency: "NGN"
             });
 
+            // 4. Customer releases the held escrow.
             const res = await authenticatedRequest(
                 "patch",
-                `/api/escrow/${happyEscrowId}/release`,
+                `/api/escrow/${escrow._id}/release`,
                 clientToken
             );
 
@@ -457,25 +166,75 @@ describe("Escrow & Dispute Financial Engine", () => {
             }
 
             expect(res.statusCode).toBe(200);
+            expect(res.body.success).toBe(true);
 
-            const artisanWallet = await Wallet.findOne({
-                user: artisan._id
-            });
+            // 5. Verify the financial calculations.
+            const platformFee = Math.round(
+                FUNDING_AMOUNT * PLATFORM_FEE_RATE * 100
+            ) / 100;
 
-            const platformWallet = await PlatformWallet.findOne({
-                key: "main"
-            });
-
-            const escrowRecord = await Escrow.findById(happyEscrowId);
-
-            const platformFee = FUNDING_AMOUNT * PLATFORM_FEE_RATE;
             const artisanPayout = FUNDING_AMOUNT - platformFee;
 
-            expect(artisanWallet.balance).toBe(artisanPayout);
+            const [
+                updatedArtisanWallet,
+                platformWallet,
+                escrowRecord,
+                updatedJob,
+                updatedArtisanProfile,
+                payoutTransaction,
+                feeTransaction,
+
+            ] = await Promise.all([
+                Wallet.findById(artisanWalletBefore._id),
+                PlatformWallet.findOne({ key: "main" }),
+                Escrow.findById(escrow._id),
+                Job.findById(happyJob._id),
+                ArtisanProfile.findById(artisanProfile._id),
+                Transaction.findOne({
+                    job: happyJob._id,
+                    type: "job_payment_release"
+                }),
+                Transaction.findOne({
+                    job: happyJob._id,
+                    type: "platform_fee"
+                })
+            ]);
+
+            // 6. Verify the artisan received the correct payout.
+            expect(updatedArtisanWallet.balance).toBe(artisanPayout);
+
+            // 7. Verify the platform's financial records.
             expect(platformWallet.escrowBalance).toBe(0);
+            expect(platformWallet.balance).toBe(platformFee);
             expect(platformWallet.totalFees).toBe(platformFee);
+
+            // 8. Verify escrow was released.
             expect(escrowRecord.escrowStatus).toBe("RELEASED");
             expect(escrowRecord.platformFee).toBe(platformFee);
+            expect(updatedJob.status).toBe("customer_confirmed");
+
+            // 9. Verify both financial ledger entries.
+            expect(payoutTransaction).not.toBeNull();
+            expect(payoutTransaction.amount).toBe(artisanPayout);
+            expect(payoutTransaction.status).toBe("successful");
+            expect(payoutTransaction.user.toString()).toBe(artisan._id.toString());
+
+            expect(feeTransaction).not.toBeNull();
+            expect(feeTransaction.amount).toBe(platformFee);
+            expect(feeTransaction.status).toBe("successful");
+            expect(feeTransaction.user).toBeUndefined();
+
+            // 10. Verify the job is marked as verified work.
+            expect(updatedJob.verifiedWork.isVerified).toBe(true);
+            expect(updatedJob.verifiedWork.escrow.toString()).toBe(
+                escrow._id.toString()
+            );
+            expect(updatedJob.verifiedWork.payoutTransaction.toString()).toBe(
+                payoutTransaction._id.toString()
+            );
+
+            // 11. Verify the artisan's completed-work counter increased once.
+            expect(updatedArtisanProfile.totalJobsCompleted).toBe(1);
         });
     });
 
@@ -608,6 +367,76 @@ describe("Escrow & Dispute Financial Engine", () => {
 
             expect(refundCount).toBe(1);
         });
+        it("should prevent moderators from resolving escrow disputes", async () => {
+            const disputeRes = await authenticatedRequest(
+                "patch",
+                `/api/escrow/${disputeEscrowId}/dispute`,
+                clientToken
+            ).send({
+                reason: "Moderator permission regression test."
+            });
+
+            expect(disputeRes.statusCode).toBe(200);
+
+            const moderator = await Admin.create({
+                name: "Moderator Test",
+                email: "moderator@test.com",
+                password: "testpassword123",
+                role: "moderator",
+                isActive: true
+            });
+
+            const moderatorToken = generateToken(
+                moderator._id,
+                moderator.role
+            );
+
+            const before = await Promise.all([
+                Wallet.findOne({ user: client._id }),
+                PlatformWallet.findOne({ key: "main" }),
+                Escrow.findById(disputeEscrowId)
+            ]);
+
+            const res = await authenticatedRequest(
+                "patch",
+                `/api/escrow/${disputeEscrowId}/resolve`,
+                moderatorToken
+            ).send({
+                resolution: "REFUNDED"
+            });
+
+            expect(res.statusCode).toBe(403);
+
+            const after = await Promise.all([
+                Wallet.findOne({ user: client._id }),
+                PlatformWallet.findOne({ key: "main" }),
+                Escrow.findById(disputeEscrowId)
+            ]);
+
+            // The customer's wallet must remain unchanged.
+            expect(after[0].balance).toBe(before[0].balance);
+
+            // Platform funds must remain unchanged.
+            expect(after[1].escrowBalance).toBe(before[1].escrowBalance);
+            expect(after[1].totalFees).toBe(before[1].totalFees);
+
+            // The dispute must remain unresolved.
+            expect(after[2].escrowStatus).toBe("DISPUTED");
+
+            // No refund or payout ledger entries may be created.
+            const financialTransactionCount = await Transaction.countDocuments({
+                job: disputeJob._id,
+                type: {
+                    $in: [
+                        "escrow_refund",
+                        "job_payment_release",
+                        "platform_fee"
+                    ]
+                }
+            });
+
+            expect(financialTransactionCount).toBe(0);
+        });
         it("should force-release disputed funds to the artisan and record both transactions", async () => {
             // 1. Client raises a dispute
             const disputeRes = await authenticatedRequest(
@@ -652,7 +481,9 @@ describe("Escrow & Dispute Financial Engine", () => {
                 platformWallet,
                 escrowRecord,
                 payoutTransaction,
-                feeTransaction
+                feeTransaction,
+                verifiedJob,
+                updatedArtisanProfile
             ] = await Promise.all([
                 Wallet.findOne({ user: artisan._id }),
                 PlatformWallet.findOne({ key: "main" }),
@@ -664,7 +495,9 @@ describe("Escrow & Dispute Financial Engine", () => {
                 Transaction.findOne({
                     job: disputeJob._id,
                     type: "platform_fee"
-                })
+                }),
+                Job.findById(disputeJob._id),
+                ArtisanProfile.findById(artisanProfile._id)
             ]);
 
             // 6. Verify the money movement
@@ -683,12 +516,16 @@ describe("Escrow & Dispute Financial Engine", () => {
             expect(payoutTransaction.amount).toBe(expectedPayout);
             expect(payoutTransaction.type).toBe("job_payment_release");
             expect(payoutTransaction.status).toBe("successful");
+            expect(verifiedJob.verifiedWork.isVerified).toBe(false);
+
 
             // 9. Verify the platform fee transaction
             expect(feeTransaction).not.toBeNull();
             expect(feeTransaction.amount).toBe(expectedFee);
             expect(feeTransaction.type).toBe("platform_fee");
             expect(feeTransaction.status).toBe("successful");
+            expect(updatedArtisanProfile.totalJobsCompleted).toBe(0);
+
 
             // 10. Ensure each transaction was recorded exactly once
             const [payoutCount, feeCount, refundCount] = await Promise.all([
@@ -709,6 +546,7 @@ describe("Escrow & Dispute Financial Engine", () => {
             expect(payoutCount).toBe(1);
             expect(feeCount).toBe(1);
             expect(refundCount).toBe(0);
+            expect(updatedArtisanProfile.tier).toBe("starter");
         });
 
         it("should prevent duplicate refunds when two admin requests resolve the same dispute concurrently", async () => {
@@ -770,6 +608,23 @@ describe("Escrow & Dispute Financial Engine", () => {
         });
 
         it("should prevent escrow release and dispute creation from both succeeding concurrently", async () => {
+            // Make this job genuinely eligible for customer-authorized release.
+            disputeJob.status = "completed";
+            disputeJob.agreedPrice = DISPUTE_AMOUNT;
+            disputeJob.assignedArtisan = artisanProfile._id;
+            await disputeJob.save();
+
+// Record the original escrow funding in the transaction ledger.
+            await Transaction.create({
+                user: client._id,
+                job: disputeJob._id,
+                amount: DISPUTE_AMOUNT,
+                type: "job_payment_escrow",
+                status: "successful",
+                reference: `FUND-TEST-${new mongoose.Types.ObjectId()}`,
+                description: "Escrow funded during application acceptance"
+            });
+
             // 1. Create the artisan wallet required by releaseEscrow
             await Wallet.create({
                 user: artisan._id,
@@ -824,6 +679,11 @@ describe("Escrow & Dispute Financial Engine", () => {
 
             // 5. Verify that only one final state was committed
             if (releaseRes.statusCode === 200) {
+                const verifiedJob = await Job.findById(disputeJob._id);
+                const updatedProfile = await ArtisanProfile.findById(artisanProfile._id);
+
+                expect(verifiedJob.verifiedWork.isVerified).toBe(true);
+                expect(updatedProfile.totalJobsCompleted).toBe(1);
                 expect(disputeRes.statusCode).not.toBe(200);
 
                 expect(escrowRecord.escrowStatus).toBe("RELEASED");
@@ -837,6 +697,11 @@ describe("Escrow & Dispute Financial Engine", () => {
                 expect(payoutCount).toBe(1);
                 expect(refundCount).toBe(0);
             } else {
+                const verifiedJob = await Job.findById(disputeJob._id);
+                const updatedProfile = await ArtisanProfile.findById(artisanProfile._id);
+
+                expect(verifiedJob.verifiedWork.isVerified).toBe(false);
+                expect(updatedProfile.totalJobsCompleted).toBe(0);
                 expect(disputeRes.statusCode).toBe(200);
 
                 expect(escrowRecord.escrowStatus).toBe("DISPUTED");

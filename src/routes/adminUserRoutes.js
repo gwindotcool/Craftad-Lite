@@ -1,18 +1,20 @@
 const express = require("express");
 const router = express.Router();
-const { getAllUsers, updateUserStatus,verifyArtisan } = require("../controllers/adminModerationController");
-const { protectAdmin, restrictTo } = require("../middleware/adminAuth");
+
+const {
+    getAllUsers,
+    updateUserStatus
+} = require("../controllers/adminModerationController");
+
+const { protectAdmin } = require("../middleware/adminAuth");
 
 // Protect all admin user routes
 router.use(protectAdmin);
 
-// Get all users (Super Admin & Moderator)
+// Get all users
 router.get("/", getAllUsers);
 
-// Suspend or activate a user (Super Admin & Moderator)
+// Suspend or activate a user
 router.patch("/:userId/status", updateUserStatus);
-
-// Verify or unverify an artisan
-router.patch("/:userId/verify", verifyArtisan);
 
 module.exports = router;

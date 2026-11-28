@@ -108,10 +108,34 @@ const jobSchema = new mongoose.Schema({
         default: 0,
         min: 0
     },
+    verifiedWork: {
+        isVerified: {
+            type: Boolean,
+            default: false
+        },
+        verifiedAt: {
+            type: Date,
+            default: null
+        },
+        escrow: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Escrow",
+            default: null
+        },
+        payoutTransaction: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Transaction",
+            default: null
+        }
+    },
 
 }, {
     timestamps: true,
     versionKey: false
+});
+jobSchema.index({
+    assignedArtisan: 1,
+    "verifiedWork.isVerified": 1
 });
 
 module.exports = mongoose.model("Job", jobSchema);
