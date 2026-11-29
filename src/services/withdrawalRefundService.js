@@ -86,7 +86,8 @@ const refundWithdrawal = async ({
          reference,
          transferStatus,
          amount,
-         currency
+         currency,
+         source = "webhook"
     }) => {
     if (
         typeof reference !== "string" ||
@@ -146,8 +147,8 @@ const refundWithdrawal = async ({
             // withdrawal. A successful transfer must not be refunded by a
             // transfer.failed event.
             const allowedStatuses = transferStatus === "reversed"
-                ? ["pending", "successful"]
-                : ["pending"];
+                ? ["pending", "successful", "requires_review"]
+                : ["pending", "requires_review"];
 
             if (!allowedStatuses.includes(withdrawal.status)) {
                 result = {
@@ -168,7 +169,9 @@ const refundWithdrawal = async ({
                     $set: {
                         status: "failed",
                         "paystack.transferStatus": transferStatus,
-                        "paystack.lastWebhookAt": new Date()
+                        [source === "admin_reconciliation"
+                            ? "paystack.lastVerifiedAt"
+                            : "paystack.lastWebhookAt"]: new Date()
                     }
                 },
                 {

@@ -1,6 +1,8 @@
 
 const Transaction = require("../models/Transaction");
 const User = require("../models/User");
+const {refundWithdrawal} = require("../services/withdrawalRefundService");
+
 
 const TRANSACTION_TYPES = [
     "wallet_fund",
@@ -216,8 +218,317 @@ const getWithdrawalTransactions = async (req, res) => {
         });
     }
 };
+// @desc    Reconcile a flagged withdrawal against Paystack
+// @route   POST /api/admin/transactions/withdrawals/:reference/reconcile
+// @access  Super admin only
+const reconcileWithdrawal = async (req, res) => {
+    try {
+        const { reference } = req.params;
 
+        if (
+            typeof reference !== "string" ||
+            !reference.trim() ||
+            reference.length > 100
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid withdrawal reference is required."
+            });
+        }
+
+        const withdrawal = await Transaction.findOne({
+            reference: reference.trim(),
+            type: "withdrawal"
+        });
+
+        if (!withdrawal) {
+            return res.status(404).json({
+                success: false,
+                message: "Withdrawal transaction not found."
+            });
+        }
+
+        if (withdrawal.status !== "requires_review") {
+            if (
+                withdrawal.status === "successful" &&
+                withdrawal.paystack?.transferStatus === "success"
+            ) {
+                return res.status(200).json({
+                    success: true,
+                    alreadyResolved: true,
+                    status: "successful",
+                    message: "This withdrawal has already been confirmed."
+                });
+            }
+
+            if (
+                withdrawal.status === "failed" &&
+                ["failed", "reversed"].includes(
+                    withdrawal.paystack?.transferStatus
+                )
+            ) {
+                return res.status(200).json({
+                    success: true,
+                    alreadyResolved: true,
+                    status: "failed",
+                    message: "This withdrawal has already been refunded."
+                });
+            }
+
+            return res.status(409).json({
+                success: false,
+                message:
+                    "Only withdrawals requiring review can be reconciled."
+            });
+        }
+
+        const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+        if (!secretKey) {
+            return res.status(503).json({
+                success: false,
+                message: "Paystack verification is currently unavailable."
+            });
+        }
+
+        // Ask Paystack for the authoritative transfer state.
+        let paystackResponse;
+        let paystackData;
+
+        try {
+            paystackResponse = await fetch(
+                `https://api.paystack.co/transfer/verify/${encodeURIComponent(
+                    withdrawal.reference
+                )}`,
+                {
+                    method: "GET",
+                    headers: {
+                        Authorization: `Bearer ${secretKey}`
+                    }
+                }
+            );
+
+            paystackData = await paystackResponse.json();
+        } catch (error) {
+            console.error(
+                `[Admin Withdrawal] Paystack verification failed for ${reference}:`,
+                error.message
+            );
+
+            return res.status(502).json({
+                success: false,
+                message:
+                    "Could not verify this transfer with Paystack. The withdrawal remains under review."
+            });
+        }
+
+        if (
+            !paystackResponse.ok ||
+            paystackData?.status !== true ||
+            !paystackData.data
+        ) {
+            return res.status(502).json({
+                success: false,
+                message:
+                    "Paystack could not confirm this transfer. The withdrawal remains under review."
+            });
+        }
+
+        const transfer = paystackData.data;
+        const transferStatus = String(
+            transfer.status || ""
+        ).toLowerCase();
+
+        // Never act on a reference, amount or currency mismatch.
+        const expectedAmountInKobo = Math.round(
+            withdrawal.amount * 100
+        );
+
+        if (
+            transfer.reference !== withdrawal.reference ||
+            !Number.isSafeInteger(transfer.amount) ||
+            transfer.amount <= 0 ||
+            !Number.isSafeInteger(expectedAmountInKobo) ||
+            transfer.amount !== expectedAmountInKobo ||
+            transfer.currency !== "NGN"
+        ) {
+            return res.status(409).json({
+                success: false,
+                message:
+                    "Paystack's reference, amount or currency does not match Craftad's withdrawal record. No financial changes were made; manual investigation is still required."
+            });
+        }
+
+        const verifiedAt = new Date();
+
+        const transferUpdates = {
+            "paystack.transferStatus": transferStatus,
+            "paystack.lastVerifiedAt": verifiedAt
+        };
+
+        if (typeof transfer.transfer_code === "string") {
+            transferUpdates["paystack.transferCode"] =
+                transfer.transfer_code;
+        }
+
+        if (Number.isSafeInteger(transfer.id)) {
+            transferUpdates["paystack.transferId"] = transfer.id;
+        }
+
+        // SUCCESS: confirm the original reserved withdrawal.
+        // Do not credit or debit the wallet again.
+        if (transferStatus === "success") {
+            const updated = await Transaction.findOneAndUpdate(
+                {
+                    _id: withdrawal._id,
+                    type: "withdrawal",
+                    status: "requires_review"
+                },
+                {
+                    $set: {
+                        ...transferUpdates,
+                        status: "successful"
+                    }
+                },
+                {
+                    new: true
+                }
+            );
+
+            if (!updated) {
+                const latest = await Transaction.findById(
+                    withdrawal._id
+                ).lean();
+
+                if (
+                    latest?.status === "successful" &&
+                    latest?.paystack?.transferStatus === "success"
+                ) {
+                    return res.status(200).json({
+                        success: true,
+                        alreadyResolved: true,
+                        status: "successful",
+                        message:
+                            "This withdrawal has already been confirmed."
+                    });
+                }
+
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "The withdrawal changed while it was being reconciled. Refresh and check its latest status."
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                reconciled: true,
+                status: "successful",
+                message:
+                    "Paystack confirmed the transfer. The withdrawal has been marked successful."
+            });
+        }
+
+        // FAILED OR REVERSED: restore the reserved funds exactly once.
+        if (
+            transferStatus === "failed" ||
+            transferStatus === "reversed"
+        ) {
+            const refundResult = await refundWithdrawal({
+                reference: withdrawal.reference,
+                transferStatus,
+                amount: transfer.amount,
+                currency: transfer.currency,
+                source: "admin_reconciliation"
+            });
+
+            if (refundResult.refunded) {
+                return res.status(200).json({
+                    success: true,
+                    reconciled: true,
+                    refunded: true,
+                    status: "failed",
+                    refundReference: refundResult.refundReference,
+                    amount: refundResult.amount,
+                    message:
+                        `Paystack confirmed the ${transferStatus} transfer. The withdrawal funds have been returned to the wallet.`
+                });
+            }
+
+            if (refundResult.duplicate) {
+                return res.status(200).json({
+                    success: true,
+                    alreadyResolved: true,
+                    status: "failed",
+                    refundReference: refundResult.refundReference,
+                    message:
+                        "This withdrawal has already been refunded."
+                });
+            }
+
+            return res.status(409).json({
+                success: false,
+                message:
+                    "The transfer was verified, but the refund was not applied. The transaction requires further investigation.",
+                details: refundResult
+            });
+        }
+
+        // PENDING, OTP, ABANDONED, BLOCKED, etc. are not treated
+        // as proof of successful settlement or a refundable failure.
+        const knownStatuses = [
+            "pending",
+            "otp",
+            "abandoned",
+            "blocked",
+            "rejected",
+            "received"
+        ];
+
+        if (knownStatuses.includes(transferStatus)) {
+            await Transaction.updateOne(
+                {
+                    _id: withdrawal._id,
+                    type: "withdrawal",
+                    status: "requires_review"
+                },
+                {
+                    $set: transferUpdates
+                }
+            );
+
+            return res.status(200).json({
+                success: true,
+                reconciled: false,
+                status: "requires_review",
+                providerStatus: transferStatus,
+                message:
+                    `Paystack currently reports "${transferStatus}". No wallet changes were made. This withdrawal remains under review.`
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            reconciled: false,
+            status: "requires_review",
+            providerStatus: transferStatus || "unknown",
+            message:
+                "Paystack returned a transfer status that requires manual investigation. No wallet changes were made."
+        });
+
+    } catch (error) {
+        console.error("Admin withdrawal reconciliation error:", error);
+
+        return res.status(error.statusCode || 500).json({
+            success: false,
+            message:
+                error.message ||
+                "Unable to reconcile this withdrawal."
+        });
+    }
+};
 module.exports = {
     getAllTransactions,
-    getWithdrawalTransactions
+    getWithdrawalTransactions,
+    reconcileWithdrawal
 };

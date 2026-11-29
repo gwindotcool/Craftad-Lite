@@ -7,7 +7,7 @@ process.env.NODE_ENV = "test";
 const request = require("supertest");
 const jwt = require("jsonwebtoken");
 const app = require("../../app");
-
+const Wallet = require("../models/Wallet");
 const User = require("../models/User");
 const Admin = require("../models/Admin");
 const Transaction = require("../models/Transaction");
@@ -33,6 +33,7 @@ const createAdmin = async (role) => {
         { id: admin._id, role: admin.role },
         process.env.JWT_SECRET
     );
+    process.env.PAYSTACK_SECRET_KEY = "test_paystack_secret";
 
     return { admin, token };
 };
@@ -58,6 +59,10 @@ const createTransaction = async (user, overrides = {}) => {
 describe("Admin Withdrawal Routes", () => {
     let artisan;
     let customer;
+
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
 
     beforeEach(async () => {
         artisan = await createUser("artisan", "artisan@example.com");
@@ -229,6 +234,280 @@ describe("Admin Withdrawal Routes", () => {
                 .set("Authorization", `Bearer ${token}`);
 
             expect(response.status).toBe(400);
+        });
+    });
+    describe("POST /api/admin/transactions/withdrawals/:reference/reconcile", () => {
+        const verifyPaystackTransfer = (
+            reference,
+            overrides = {}
+        ) => ({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                status: true,
+                message: "Transfer retrieved",
+                data: {
+                    reference,
+                    amount: 500000,
+                    currency: "NGN",
+                    status: "success",
+                    transfer_code: "TRF_VERIFIED",
+                    id: 987654,
+                    ...overrides
+                }
+            })
+        });
+
+        const reconcile = (token, reference) =>
+            request(app)
+                .post(
+                    `/api/admin/transactions/withdrawals/${encodeURIComponent(reference)}/reconcile`
+                )
+                .set("Authorization", `Bearer ${token}`);
+
+        it("prevents moderators from reconciling withdrawals", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review"
+            });
+
+            const { token } = await createAdmin("moderator");
+            const fetchSpy = jest.spyOn(global, "fetch");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            expect(response.status).toBe(403);
+            expect(fetchSpy).not.toHaveBeenCalled();
+            expect(
+                (await Transaction.findById(withdrawal._id)).status
+            ).toBe("requires_review");
+        });
+
+        it("marks a verified successful withdrawal successful without crediting the wallet again", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review",
+                reference: "CRAFTAD-WD-RECONCILE-SUCCESS"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            const fetchSpy = jest.spyOn(global, "fetch")
+                .mockResolvedValue(
+                    verifyPaystackTransfer(withdrawal.reference)
+                );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+
+            expect(response.status).toBe(200);
+            expect(response.body.reconciled).toBe(true);
+            expect(response.body.status).toBe("successful");
+
+            expect(updated.status).toBe("successful");
+            expect(updated.paystack.transferStatus).toBe("success");
+            expect(updated.paystack.lastVerifiedAt).toBeInstanceOf(Date);
+
+            expect(wallet.balance).toBe(7000);
+
+            expect(fetchSpy).toHaveBeenCalledWith(
+                `https://api.paystack.co/transfer/verify/${withdrawal.reference}`,
+                expect.objectContaining({
+                    method: "GET",
+                    headers: {
+                        Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`
+                    }
+                })
+            );
+
+            expect(
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(0);
+        });
+
+        it("refunds a verified failed withdrawal from requires_review exactly once", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review",
+                reference: "CRAFTAD-WD-RECONCILE-FAILED"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue(
+                verifyPaystackTransfer(withdrawal.reference, {
+                    status: "failed"
+                })
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+            const refund = await Transaction.findOne({
+                relatedTransaction: withdrawal._id,
+                type: "withdrawal_refund"
+            });
+
+            expect(response.status).toBe(200);
+            expect(response.body.refunded).toBe(true);
+
+            expect(updated.status).toBe("failed");
+            expect(updated.paystack.transferStatus).toBe("failed");
+
+            expect(wallet.balance).toBe(12000);
+            expect(refund).not.toBeNull();
+            expect(refund.amount).toBe(5000);
+            expect(refund.status).toBe("successful");
+        });
+
+        it("refunds a verified reversed withdrawal from requires_review", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review",
+                reference: "CRAFTAD-WD-RECONCILE-REVERSED"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue(
+                verifyPaystackTransfer(withdrawal.reference, {
+                    status: "reversed"
+                })
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+
+            expect(response.status).toBe(200);
+            expect(response.body.refunded).toBe(true);
+
+            expect(updated.status).toBe("failed");
+            expect(updated.paystack.transferStatus).toBe("reversed");
+            expect(wallet.balance).toBe(12000);
+
+            expect(
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(1);
+        });
+
+        it("leaves a withdrawal under review when Paystack still reports pending", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review",
+                reference: "CRAFTAD-WD-RECONCILE-PENDING"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue(
+                verifyPaystackTransfer(withdrawal.reference, {
+                    status: "pending"
+                })
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+
+            expect(response.status).toBe(200);
+            expect(response.body.reconciled).toBe(false);
+            expect(response.body.status).toBe("requires_review");
+
+            expect(updated.status).toBe("requires_review");
+            expect(updated.paystack.transferStatus).toBe("pending");
+            expect(updated.paystack.lastVerifiedAt).toBeInstanceOf(Date);
+
+            expect(wallet.balance).toBe(7000);
+        });
+
+        it("does not move funds when Paystack returns a mismatched amount", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review",
+                reference: "CRAFTAD-WD-RECONCILE-MISMATCH"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue(
+                verifyPaystackTransfer(withdrawal.reference, {
+                    amount: 250000,
+                    status: "failed"
+                })
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+
+            expect(response.status).toBe(409);
+            expect(updated.status).toBe("requires_review");
+            expect(wallet.balance).toBe(7000);
+
+            expect(
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(0);
+        });
+
+        it("keeps the withdrawal under review when Paystack cannot be reached", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "requires_review",
+                reference: "CRAFTAD-WD-RECONCILE-TIMEOUT"
+            });
+
+            jest.spyOn(global, "fetch").mockRejectedValue(
+                new Error("Network timeout")
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            expect(response.status).toBe(502);
+
+            expect(
+                (await Transaction.findById(withdrawal._id)).status
+            ).toBe("requires_review");
         });
     });
 });

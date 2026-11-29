@@ -102,6 +102,10 @@ const transactionSchema = new mongoose.Schema(
             lastWebhookAt: {
                 type: Date,
                 default: null
+            },
+            lastVerifiedAt: {
+                type: Date,
+                default: null
             }
         }
 
