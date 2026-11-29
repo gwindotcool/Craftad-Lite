@@ -311,6 +311,10 @@ const reconcileWithdrawal = async (req, res) => {
             );
 
             paystackData = await paystackResponse.json();
+            console.log("[Admin Withdrawal] Paystack verification completed:", {
+                reference: withdrawal.reference,
+                httpStatus: paystackResponse.status
+            });
         } catch (error) {
             console.error(
                 `[Admin Withdrawal] Paystack verification failed for ${reference}:`,
@@ -329,6 +333,14 @@ const reconcileWithdrawal = async (req, res) => {
             paystackData?.status !== true ||
             !paystackData.data
         ) {
+            console.error("[Admin Withdrawal] Paystack verification details:", {
+                reference: withdrawal.reference,
+                httpStatus: paystackResponse.status,
+                paystackStatus: paystackData?.status,
+                paystackMessage: paystackData?.message,
+                hasData: Boolean(paystackData?.data)
+            });
+
             return res.status(502).json({
                 success: false,
                 message:
