@@ -448,7 +448,6 @@ exports.resolveBank = async (req, res) => {
 exports.addWithdrawalBank = async (req, res) => {
     // In production, the frontend passes these after step 1 succeeds
     const { accountName, accountNumber, bankCode } = req.body;
-    console.log("🚨 JWT PAYLOAD IN ADD-BANK:", req.user);
     const userId = req.user.id
 
     if (!userId) {

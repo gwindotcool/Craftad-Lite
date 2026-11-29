@@ -333,6 +333,96 @@ describe("Admin Withdrawal Routes", () => {
                 })
             ).toBe(0);
         });
+        it("reconciles a pending withdrawal confirmed successful by Paystack", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "pending",
+                reference: "CRAFTAD-WD-PENDING-SUCCESS"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue(
+                verifyPaystackTransfer(withdrawal.reference)
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+
+            expect(response.status).toBe(200);
+            expect(response.body.reconciled).toBe(true);
+            expect(response.body.status).toBe("successful");
+
+            expect(updated.status).toBe("successful");
+            expect(updated.paystack.transferStatus).toBe("success");
+
+            // The original withdrawal already reserved the funds.
+            // Successful reconciliation must not debit the wallet again.
+            expect(wallet.balance).toBe(7000);
+
+            expect(
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(0);
+        });
+        it("refunds a pending withdrawal when Paystack confirms it failed", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "pending",
+                reference: "CRAFTAD-WD-PENDING-FAILED"
+            });
+
+            await Wallet.create({
+                user: artisan._id,
+                balance: 7000,
+                currency: "NGN"
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue(
+                verifyPaystackTransfer(withdrawal.reference, {
+                    status: "failed"
+                })
+            );
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const repeatResponse = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+            const wallet = await Wallet.findOne({ user: artisan._id });
+
+            expect(response.status).toBe(200);
+            expect(response.body.refunded).toBe(true);
+
+            expect(updated.status).toBe("failed");
+            expect(updated.paystack.transferStatus).toBe("failed");
+
+            expect(wallet.balance).toBe(12000);
+
+            expect(
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(1);
+
+            expect(repeatResponse.status).toBe(200);
+            expect(repeatResponse.body.alreadyResolved).toBe(true);
+            expect(repeatResponse.body.status).toBe("failed");
+
+            expect(wallet.balance).toBe(12000);
+            expect(fetch).toHaveBeenCalledTimes(1);
+        });
 
         it("refunds a verified failed withdrawal from requires_review exactly once", async () => {
             const withdrawal = await createTransaction(artisan, {
@@ -373,6 +463,7 @@ describe("Admin Withdrawal Routes", () => {
             expect(refund).not.toBeNull();
             expect(refund.amount).toBe(5000);
             expect(refund.status).toBe("successful");
+
         });
 
         it("refunds a verified reversed withdrawal from requires_review", async () => {
@@ -417,7 +508,6 @@ describe("Admin Withdrawal Routes", () => {
 
         it("leaves a withdrawal under review when Paystack still reports pending", async () => {
             const withdrawal = await createTransaction(artisan, {
-                status: "requires_review",
                 reference: "CRAFTAD-WD-RECONCILE-PENDING"
             });
 

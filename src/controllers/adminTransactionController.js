@@ -248,7 +248,9 @@ const reconcileWithdrawal = async (req, res) => {
             });
         }
 
-        if (withdrawal.status !== "requires_review") {
+        const reconcilableStatuses = ["pending", "requires_review"];
+
+        if (!reconcilableStatuses.includes(withdrawal.status)) {
             if (
                 withdrawal.status === "successful" &&
                 withdrawal.paystack?.transferStatus === "success"
@@ -278,7 +280,7 @@ const reconcileWithdrawal = async (req, res) => {
             return res.status(409).json({
                 success: false,
                 message:
-                    "Only withdrawals requiring review can be reconciled."
+                    "Only pending or review-required withdrawals can be reconciled."
             });
         }
 
@@ -382,7 +384,7 @@ const reconcileWithdrawal = async (req, res) => {
                 {
                     _id: withdrawal._id,
                     type: "withdrawal",
-                    status: "requires_review"
+                    status: { $in: reconcilableStatuses }
                 },
                 {
                     $set: {
@@ -485,18 +487,34 @@ const reconcileWithdrawal = async (req, res) => {
             "received"
         ];
 
-        if (knownStatuses.includes(transferStatus)) {
-            await Transaction.updateOne(
-                {
-                    _id: withdrawal._id,
-                    type: "withdrawal",
-                    status: "requires_review"
-                },
-                {
-                    $set: transferUpdates
-                }
-            );
+        const isKnownStatus = knownStatuses.includes(transferStatus);
 
+        // A non-final Paystack response must never release or refund funds.
+        // Move pending withdrawals into requires_review so an admin can
+        // monitor and verify them again later.
+        const reviewUpdate = await Transaction.updateOne(
+            {
+                _id: withdrawal._id,
+                type: "withdrawal",
+                status: { $in: reconcilableStatuses }
+            },
+            {
+                $set: {
+                    ...transferUpdates,
+                    status: "requires_review"
+                }
+            }
+        );
+
+        if (reviewUpdate.modifiedCount !== 1) {
+            return res.status(409).json({
+                success: false,
+                message:
+                    "The withdrawal changed while it was being reconciled. Refresh and check its latest status."
+            });
+        }
+
+        if (isKnownStatus) {
             return res.status(200).json({
                 success: true,
                 reconciled: false,
