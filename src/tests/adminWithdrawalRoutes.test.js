@@ -579,9 +579,51 @@ describe("Admin Withdrawal Routes", () => {
             ).toBe(0);
         });
 
-        it("keeps the withdrawal under review when Paystack cannot be reached", async () => {
+        it("moves an unconfirmed Paystack 404 withdrawal into requires_review without refunding", async () => {
             const withdrawal = await createTransaction(artisan, {
-                status: "requires_review",
+                status: "pending",
+                reference: "CRAFTAD-WD-RECONCILE-NOT-FOUND",
+                paystack: {
+                    recipientCode: "RCP_TEST",
+                    transferCode: null,
+                    transferId: null,
+                    transferStatus: "pending"
+                }
+            });
+
+            jest.spyOn(global, "fetch").mockResolvedValue({
+                ok: false,
+                status: 404,
+                json: async () => ({
+                    status: false,
+                    message: "Transfer not found",
+                    data: null
+                })
+            });
+
+            const { token } = await createAdmin("super_admin");
+
+            const response = await reconcile(token, withdrawal.reference);
+
+            const updated = await Transaction.findById(withdrawal._id);
+
+            expect(response.status).toBe(502);
+            expect(updated.status).toBe("requires_review");
+            expect(updated.paystack.transferStatus).toBe("pending");
+            expect(updated.paystack.lastVerifiedAt).toBeInstanceOf(Date);
+
+            expect(
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(0);
+        });
+
+
+        it("moves a pending withdrawal into review when Paystack cannot be reached", async () => {
+            const withdrawal = await createTransaction(artisan, {
+                status: "pending",
                 reference: "CRAFTAD-WD-RECONCILE-TIMEOUT"
             });
 
@@ -593,11 +635,21 @@ describe("Admin Withdrawal Routes", () => {
 
             const response = await reconcile(token, withdrawal.reference);
 
+            const updated = await Transaction.findById(withdrawal._id);
+
             expect(response.status).toBe(502);
+            expect(response.body.status).toBe("requires_review");
+
+            expect(updated.status).toBe("requires_review");
+            expect(updated.paystack.transferStatus).toBe("pending");
+            expect(updated.paystack.lastVerifiedAt).toBeInstanceOf(Date);
 
             expect(
-                (await Transaction.findById(withdrawal._id)).status
-            ).toBe("requires_review");
+                await Transaction.countDocuments({
+                    type: "withdrawal_refund",
+                    relatedTransaction: withdrawal._id
+                })
+            ).toBe(0);
         });
     });
 });

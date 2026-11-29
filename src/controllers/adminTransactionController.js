@@ -321,13 +321,35 @@ const reconcileWithdrawal = async (req, res) => {
                 error.message
             );
 
+            const reviewUpdate = await Transaction.updateOne(
+                {
+                    _id: withdrawal._id,
+                    type: "withdrawal",
+                    status: { $in: reconcilableStatuses }
+                },
+                {
+                    $set: {
+                        status: "requires_review",
+                        "paystack.lastVerifiedAt": new Date()
+                    }
+                }
+            );
+
+            if (reviewUpdate.modifiedCount !== 1) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "The withdrawal changed while it was being reconciled. Refresh and check its latest status."
+                });
+            }
+
             return res.status(502).json({
                 success: false,
+                status: "requires_review",
                 message:
-                    "Could not verify this transfer with Paystack. The withdrawal remains under review."
+                    "Could not verify this transfer with Paystack. The withdrawal has been moved to review. No wallet changes were made."
             });
         }
-
         if (
             !paystackResponse.ok ||
             paystackData?.status !== true ||
@@ -341,35 +363,72 @@ const reconcileWithdrawal = async (req, res) => {
                 hasData: Boolean(paystackData?.data)
             });
 
+            // A failed lookup is not proof that the transfer failed.
+            // Preserve the withdrawal for investigation without refunding.
+            const reviewUpdate = await Transaction.updateOne(
+                {
+                    _id: withdrawal._id,
+                    type: "withdrawal",
+                    status: { $in: reconcilableStatuses }
+                },
+                {
+                    $set: {
+                        status: "requires_review",
+                        "paystack.lastVerifiedAt": new Date()
+                    }
+                }
+            );
+
+            if (reviewUpdate.modifiedCount !== 1) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "The withdrawal changed while it was being reconciled. Refresh and check its latest status."
+                });
+            }
+
             return res.status(502).json({
                 success: false,
+                status: "requires_review",
                 message:
-                    "Paystack could not confirm this transfer. The withdrawal remains under review."
+                    "Paystack could not confirm this transfer. The withdrawal has been moved to review. No wallet changes were made."
             });
         }
 
         const transfer = paystackData.data;
+
         const transferStatus = String(
             transfer.status || ""
         ).toLowerCase();
 
-        // Never act on a reference, amount or currency mismatch.
-        const expectedAmountInKobo = Math.round(
-            withdrawal.amount * 100
-        );
+        const expectedAmountInKobo = Number(withdrawal.amount) * 100;
 
-        if (
-            transfer.reference !== withdrawal.reference ||
-            !Number.isSafeInteger(transfer.amount) ||
-            transfer.amount <= 0 ||
-            !Number.isSafeInteger(expectedAmountInKobo) ||
-            transfer.amount !== expectedAmountInKobo ||
-            transfer.currency !== "NGN"
-        ) {
+        const isValidTransfer =
+            transfer.reference === withdrawal.reference &&
+            Number.isSafeInteger(transfer.amount) &&
+            transfer.amount > 0 &&
+            Number.isSafeInteger(expectedAmountInKobo) &&
+            expectedAmountInKobo > 0 &&
+            transfer.amount === expectedAmountInKobo &&
+            transfer.currency === "NGN";
+
+        if (!isValidTransfer) {
+            console.error(
+                "[Admin Withdrawal] Paystack transfer verification mismatch:",
+                {
+                    referenceMatches:
+                        transfer.reference === withdrawal.reference,
+                    amountMatches:
+                        transfer.amount === expectedAmountInKobo,
+                    currencyMatches:
+                        transfer.currency === "NGN"
+                }
+            );
+
             return res.status(409).json({
                 success: false,
                 message:
-                    "Paystack's reference, amount or currency does not match Craftad's withdrawal record. No financial changes were made; manual investigation is still required."
+                    "Paystack returned transfer details that do not match this withdrawal. No wallet changes were made."
             });
         }
 
