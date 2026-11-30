@@ -202,6 +202,75 @@ describe("Application Concurrency Protection", () => {
 
         expect(application.agreedPrice).toBeNull();
     });
+    it("should reject an artisan who applies to the same job twice", async () => {
+        const artisanAToken = generateToken(artisanA._id, artisanA.role);
+
+        const response = await authenticatedRequest(
+            "post",
+            `/api/applications/apply/${job._id}`,
+            artisanAToken
+        ).send({
+            proposedPrice: AGREED_PRICE,
+            message: "I want to apply again."
+        });
+
+        expect(response.status).toBe(409);
+        expect(response.body.success).toBe(false);
+        expect(response.body.message).toBe(
+            "You have already applied for this job."
+        );
+
+        const applications = await Application.find({
+            job: job._id,
+            artisan: artisanA._id
+        });
+
+        expect(applications).toHaveLength(1);
+    });
+    it("should not report a duplicate Conversation key as an existing application", async () => {
+        const duplicateConversationError = Object.assign(
+            new Error("Duplicate key in conversations collection"),
+            {
+                code: 11000,
+                keyPattern: { application: 1 },
+                keyValue: { application: "duplicate-test-id" }
+            }
+        );
+
+        const conversationCreateSpy = jest
+            .spyOn(Conversation, "create")
+            .mockRejectedValueOnce(duplicateConversationError);
+
+        let response;
+
+        try {
+            response = await authenticatedRequest(
+                "post",
+                `/api/applications/apply/${job._id}`,
+                artisanBToken
+            ).send({
+                proposedPrice: AGREED_PRICE,
+                message: "I can handle this plumbing job."
+            });
+        } finally {
+            conversationCreateSpy.mockRestore();
+        }
+
+        // A Conversation duplicate must not be reported as an
+        // existing Application.
+        expect(response.status).not.toBe(409);
+        expect(response.body.message).not.toBe(
+            "You have already applied for this job."
+        );
+
+        // The failed transaction must roll back the Application.
+        const application = await Application.findOne({
+            job: job._id,
+            artisan: artisanB._id
+        });
+
+        expect(application).toBeNull();
+    });
     it("should create the artisan's application message as the first private conversation message", async () => {
         const proposalMessage =
             "I have reviewed your plumbing issue and can handle the repair.";

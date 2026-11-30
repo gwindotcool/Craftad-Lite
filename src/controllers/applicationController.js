@@ -76,8 +76,20 @@ const notifySafely = async (notification) => {
         console.error("[Application Notification Error]", error.message);
     }
 };
-
 const isDuplicateKeyError = (error) => error?.code === 11000;
+
+const isDuplicateApplicationError = (error) => {
+    if (error?.code !== 11000) {
+        return false;
+    }
+
+    const keyPattern = error.keyPattern || {};
+
+    return (
+        keyPattern.artisan === 1 &&
+        keyPattern.job === 1
+    );
+};
 
 const hasErrorLabel = (error, label) => {
     return (
@@ -256,10 +268,18 @@ exports.applyForJob = async (req, res) => {
         });
 
     } catch (error) {
-        if (isDuplicateKeyError(error)) {
+        if (isDuplicateApplicationError(error)) {
             return res.status(409).json({
                 success: false,
                 message: "You have already applied for this job."
+            });
+        }
+
+        if (error?.code === 11000) {
+            console.error("[Application Duplicate Key Error]", {
+                keyPattern: error.keyPattern,
+                keyValue: error.keyValue,
+                message: error.message
             });
         }
 
