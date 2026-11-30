@@ -521,6 +521,12 @@ exports.acceptApplication = async (req, res) => {
                     400
                 );
             }
+            if (isArtisan && req.body?.confirmTravel !== true) {
+                throw createHttpError(
+                    "You must confirm that you can travel to the customer's job location before accepting this counteroffer.",
+                    400
+                );
+            }
             const amount = Number(finalOffer.amount);
 
             if (
@@ -579,6 +585,20 @@ exports.acceptApplication = async (req, res) => {
              * Assign the job conditionally.
              * This prevents two applications from winning the same job.
              */
+            const jobUpdate = {
+                status: "assigned",
+                agreedPrice: amount,
+                assignedArtisan: artisanProfile._id
+            };
+
+            if (isArtisan) {
+                jobUpdate.travelConfirmation = {
+                    confirmedBy: actorId,
+                    confirmedAt: new Date(),
+                    jobLocation: job.location
+                };
+            }
+
             const assignedJob = await Job.findOneAndUpdate(
                 {
                     _id: job._id,
@@ -587,18 +607,13 @@ exports.acceptApplication = async (req, res) => {
                     assignedArtisan: null
                 },
                 {
-                    $set: {
-                        status: "assigned",
-                        agreedPrice: amount,
-                        assignedArtisan: artisanProfile._id
-                    }
+                    $set: jobUpdate
                 },
                 {
                     new: true,
                     session
                 }
             );
-
             if (!assignedJob) {
                 throw createHttpError(
                     "Another application has already been accepted for this job.",

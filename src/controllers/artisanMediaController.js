@@ -1,4 +1,3 @@
-
 const mongoose = require("mongoose");
 
 const ArtisanProfile = require("../models/ArtisanProfile");
@@ -6,7 +5,9 @@ const ArtisanMedia = require("../models/ArtisanMedia");
 
 const {
     uploadPortfolioImage,
-    deletePortfolioImage
+    deletePortfolioImage,
+    uploadProfilePhoto,
+    deleteProfilePhoto
 } = require("../services/artisanMediaService");
 
 const MAX_PORTFOLIO_IMAGES = 10;
@@ -228,6 +229,140 @@ exports.getMyPortfolio = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Unable to retrieve portfolio images."
+        });
+    }
+};
+// Upload or replace the artisan's profile photo.
+exports.uploadProfilePhoto = async (req, res) => {
+    const artisanUserId = req.user.id;
+    let uploadedPhoto = null;
+
+    try {
+        if (!req.file) {
+            return res.status(400).json({
+                success: false,
+                message: "Please select a profile photo."
+            });
+        }
+
+        const profile = await ArtisanProfile.findOne({
+            user: artisanUserId
+        });
+
+        if (!profile) {
+            return res.status(404).json({
+                success: false,
+                message: "Create your artisan profile before uploading a photo."
+            });
+        }
+
+        const oldPhoto = profile.profilePhoto?.publicId
+            ? { ...profile.profilePhoto.toObject?.() || profile.profilePhoto }
+            : null;
+
+        uploadedPhoto = await uploadProfilePhoto(req.file);
+
+        profile.profilePhoto = uploadedPhoto;
+        await profile.save();
+
+        let cleanupPending = false;
+
+        if (oldPhoto?.publicId) {
+            try {
+                await deleteProfilePhoto(oldPhoto);
+            } catch (cleanupError) {
+                cleanupPending = true;
+                console.error("Old profile photo cleanup failed:", cleanupError);
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            cleanupPending,
+            message: cleanupPending
+                ? "Profile photo updated. Old image cleanup is pending."
+                : "Profile photo updated successfully.",
+            profilePhoto: {
+                url: profile.profilePhoto.url
+            }
+        });
+    } catch (error) {
+        if (uploadedPhoto) {
+            try {
+                await deleteProfilePhoto(uploadedPhoto);
+            } catch (cleanupError) {
+                console.error("New profile photo cleanup failed:", cleanupError);
+            }
+        }
+
+        console.error("Profile photo upload error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to update your profile photo."
+        });
+    }
+};
+
+// Remove the artisan's profile photo.
+exports.deleteProfilePhoto = async (req, res) => {
+    const artisanUserId = req.user.id;
+
+    try {
+        const profile = await ArtisanProfile.findOne({
+            user: artisanUserId
+        });
+
+        if (!profile) {
+            return res.status(404).json({
+                success: false,
+                message: "Artisan profile not found."
+            });
+        }
+
+        const oldPhoto = profile.profilePhoto?.publicId
+            ? {
+                publicId: profile.profilePhoto.publicId,
+                url: profile.profilePhoto.url
+            }
+            : null;
+
+        if (!oldPhoto) {
+            return res.status(404).json({
+                success: false,
+                message: "No profile photo exists."
+            });
+        }
+
+        profile.profilePhoto = {
+            publicId: null,
+            url: null
+        };
+
+        await profile.save();
+
+        let cleanupPending = false;
+
+        try {
+            await deleteProfilePhoto(oldPhoto);
+        } catch (cleanupError) {
+            cleanupPending = true;
+            console.error("Profile photo deletion cleanup failed:", cleanupError);
+        }
+
+        return res.status(200).json({
+            success: true,
+            cleanupPending,
+            message: cleanupPending
+                ? "Profile photo removed. Storage cleanup is pending."
+                : "Profile photo removed successfully."
+        });
+    } catch (error) {
+        console.error("Profile photo deletion error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to remove your profile photo."
         });
     }
 };

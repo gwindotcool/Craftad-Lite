@@ -72,7 +72,72 @@ const deletePortfolioImage = async (media) => {
     return result;
 };
 
+const uploadProfilePhoto = async (file) => {
+    if (!file || !Buffer.isBuffer(file.buffer)) {
+        throw new Error("A valid profile photo is required.");
+    }
+
+    const cloudinary = getCloudinary();
+
+    return new Promise((resolve, reject) => {
+        const uploadStream = cloudinary.uploader.upload_stream(
+            {
+                folder: "craftad/artisan-profile-photos",
+                resource_type: "image",
+                type: "upload"
+            },
+            (error, result) => {
+                if (error) {
+                    return reject(error);
+                }
+
+                if (
+                    !result?.public_id ||
+                    !result?.secure_url ||
+                    result.resource_type !== "image"
+                ) {
+                    return reject(
+                        new Error("Cloudinary returned incomplete profile photo metadata.")
+                    );
+                }
+
+                resolve({
+                    publicId: result.public_id,
+                    url: result.secure_url
+                });
+            }
+        );
+
+        Readable.from([file.buffer]).pipe(uploadStream);
+    });
+};
+
+const deleteProfilePhoto = async (photo) => {
+    if (!photo?.publicId) {
+        return null;
+    }
+
+    const cloudinary = getCloudinary();
+
+    const result = await cloudinary.uploader.destroy(
+        photo.publicId,
+        {
+            resource_type: "image",
+            type: "upload",
+            invalidate: true
+        }
+    );
+
+    if (result.result !== "ok" && result.result !== "not found") {
+        throw new Error("Cloudinary could not delete the profile photo.");
+    }
+
+    return result;
+};
+
 module.exports = {
     uploadPortfolioImage,
-    deletePortfolioImage
+    deletePortfolioImage,
+    uploadProfilePhoto,
+    deleteProfilePhoto
 };

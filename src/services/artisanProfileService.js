@@ -116,20 +116,38 @@ const getReviewMetrics = async (artisanUserIds) => {
 };
 
 const buildPublicArtisanSummary = ({
-                                       profile,
-                                       user,
-                                       totalJobsCompleted,
-                                       reviewMetrics,
-                                       portfolio = [],
-                                       isIdentityVerified = false
-                                   }) => ({
+         profile,
+         user,
+         totalJobsCompleted,
+         reviewMetrics,
+         portfolio = [],
+         isIdentityVerified = false
+    }) => ({
     artisanId: user._id,
     displayName: user.fullName,
+    profilePhoto: profile.profilePhoto?.url
+        ? { url: profile.profilePhoto.url }
+        : null,
     skills: profile.skills,
     yearsOfExperience: profile.yearsOfExperience,
     bio: profile.bio || "",
+
+    serviceLocations:
+        Array.isArray(profile.serviceLocations) &&
+        profile.serviceLocations.length > 0
+            ? profile.serviceLocations.map(item => ({
+                area: item.area,
+                radiusKm: item.radiusKm
+            }))
+            : (profile.serviceAreas || []).map(area => ({
+                area,
+                radiusKm: profile.serviceRadiusKm || 10
+            })),
+
+// Temporary compatibility fields for older frontend consumers.
     serviceAreas: profile.serviceAreas || [],
-    serviceRadiusKm: profile.serviceRadiusKm,
+    serviceRadiusKm: profile.serviceRadiusKm || 10,
+
     ratingAverage: reviewMetrics.ratingAverage || 0,
     totalReviews: reviewMetrics.totalReviews || 0,
     totalJobsCompleted,
@@ -140,11 +158,11 @@ const buildPublicArtisanSummary = ({
 
 // GET /api/artisans/public
 exports.getPublicArtisans = async ({
-                                       page,
-                                       limit,
-                                       skill,
-                                       area
-                                   } = {}) => {
+         page,
+         limit,
+         skill,
+         area
+    } = {}) => {
     const pagination = getPagination(page, limit);
 
     // Build filters for public profile discovery.
@@ -160,10 +178,25 @@ exports.getPublicArtisans = async ({
     }
 
     if (typeof area === "string" && area.trim()) {
-        profileFilter.serviceAreas = {
-            $regex: area.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-            $options: "i"
-        };
+        const escapedArea = area.trim().replace(
+            /[.*+?^${}()|[\]\\]/g,
+            "\\$&"
+        );
+
+        profileFilter.$or = [
+            {
+                "serviceLocations.area": {
+                    $regex: escapedArea,
+                    $options: "i"
+                }
+            },
+            {
+                serviceAreas: {
+                    $regex: escapedArea,
+                    $options: "i"
+                }
+            }
+        ];
     }
 // Calculate the marketplace-wide average rating.
 // This deliberately ignores the current skill and area filters.

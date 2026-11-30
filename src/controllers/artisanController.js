@@ -8,6 +8,7 @@ const ALLOWED_PROFILE_FIELDS = [
     "bio",
     "serviceAreas",
     "serviceRadiusKm",
+    "serviceLocations",
     "location"
 ];
 
@@ -158,6 +159,78 @@ const validateProfileFields = (body, isCreate = false) => {
             body.serviceRadiusKm > 200
         ) {
             return "Service radius must be a number between 1 and 200 kilometres.";
+        }
+    }
+
+    if (body.serviceLocations !== undefined) {
+        if (
+            !Array.isArray(body.serviceLocations) ||
+            body.serviceLocations.length > MAX_SERVICE_AREAS
+        ) {
+            return `Provide an array containing no more than ${MAX_SERVICE_AREAS} service locations.`;
+        }
+
+        const normalizedLocations = body.serviceLocations.map((item) => {
+            if (
+                !item ||
+                typeof item !== "object" ||
+                Array.isArray(item)
+            ) {
+                return null;
+            }
+
+            const keys = Object.keys(item);
+
+            if (
+                keys.some(key => !["area", "radiusKm"].includes(key))
+            ) {
+                return null;
+            }
+
+            const area =
+                typeof item.area === "string" ? item.area.trim() : "";
+
+            if (
+                !area ||
+                area.length > MAX_SERVICE_AREA_LENGTH
+            ) {
+                return null;
+            }
+
+            if (
+                typeof item.radiusKm !== "number" ||
+                !Number.isFinite(item.radiusKm) ||
+                item.radiusKm < 1 ||
+                item.radiusKm > 200
+            ) {
+                return null;
+            }
+
+            return {
+                area,
+                radiusKm: item.radiusKm
+            };
+        });
+
+        if (normalizedLocations.some(item => item === null)) {
+            return "Each service location must have a valid area and a radius between 1 and 200 kilometres.";
+        }
+
+        const uniqueAreas = new Set(
+            normalizedLocations.map(item => item.area.toLowerCase())
+        );
+
+        if (uniqueAreas.size !== normalizedLocations.length) {
+            return "Duplicate service locations are not allowed.";
+        }
+
+        body.serviceLocations = normalizedLocations;
+
+        // Keep legacy fields synchronized for older backend consumers.
+        body.serviceAreas = normalizedLocations.map(item => item.area);
+
+        if (normalizedLocations.length > 0) {
+            body.serviceRadiusKm = normalizedLocations[0].radiusKm;
         }
     }
 
@@ -338,9 +411,37 @@ exports.updateProfile = async (req, res) => {
             });
         }
 
+        const updateData = { ...req.body };
+
+        // Support older clients that still submit serviceAreas.
+        // Preserve the artisan's existing radius for each area.
+        if (
+            updateData.serviceAreas !== undefined &&
+            updateData.serviceLocations === undefined
+        ) {
+            const existingLocations = Array.isArray(profile.serviceLocations)
+                ? profile.serviceLocations
+                : [];
+
+            updateData.serviceLocations = updateData.serviceAreas.map(area => {
+                const existingLocation = existingLocations.find(
+                    item =>
+                        item.area?.trim().toLowerCase() === area.toLowerCase()
+                );
+
+                return {
+                    area,
+                    radiusKm:
+                        existingLocation?.radiusKm ??
+                        profile.serviceRadiusKm ??
+                        10
+                };
+            });
+        }
+
         for (const field of ALLOWED_PROFILE_FIELDS) {
-            if (req.body[field] !== undefined) {
-                profile[field] = req.body[field];
+            if (updateData[field] !== undefined) {
+                profile[field] = updateData[field];
             }
         }
 

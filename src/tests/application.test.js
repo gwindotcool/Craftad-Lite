@@ -238,6 +238,7 @@ describe("Application acceptance and escrow integration", () => {
             const updatedJob = await Job.findById(job._id);
 
             expect(updatedJob.status).toBe("assigned");
+            expect(updatedJob.travelConfirmation).toBeNull();
             expect(updatedJob.agreedPrice).toBe(jobPrice);
             expect(updatedJob.assignedArtisan).toBeDefined();
 
@@ -343,7 +344,8 @@ describe("Application acceptance and escrow integration", () => {
 
             const response = await request(app)
                 .patch(`/api/applications/accept/${application._id}`)
-                .set("Authorization", `Bearer ${artisanToken}`);
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .send({ confirmTravel: true });
 
             expect(response.status).toBe(200);
 
@@ -451,7 +453,100 @@ describe("Application acceptance and escrow integration", () => {
 
             expect(reconciliation.status).toBe("confirmed");
         });
+        it("should reject artisan acceptance when travel confirmation is missing", async () => {
+            const { job, application, initialOffer } =
+                await createTestScenario(100000);
+
+            initialOffer.status = "superseded";
+            await initialOffer.save();
+
+            const customerCounteroffer = await PriceOffer.create({
+                application: application._id,
+                conversation: initialOffer.conversation,
+                proposedBy: customer._id,
+                amount: 25000,
+                status: "pending",
+                supersedes: initialOffer._id
+            });
+
+            application.currentOffer = customerCounteroffer._id;
+            await application.save();
+
+            const artisanToken = generateToken(artisan._id, "artisan");
+
+            const response = await request(app)
+                .patch(`/api/applications/accept/${application._id}`)
+                .set("Authorization", `Bearer ${artisanToken}`);
+
+            expect(response.status).toBe(400);
+
+            const updatedJob = await Job.findById(job._id);
+            expect(updatedJob.status).toBe("open");
+            expect(updatedJob.assignedArtisan).toBeNull();
+            expect(updatedJob.travelConfirmation).toBeNull();
+
+            const customerWallet = await Wallet.findOne({
+                user: customer._id
+            });
+            expect(customerWallet.balance).toBe(100000);
+
+            expect(await Escrow.countDocuments({ job: job._id })).toBe(0);
+
+            const updatedApplication = await Application.findById(application._id);
+            expect(updatedApplication.status).toBe("negotiating");
+
+            const updatedOffer = await PriceOffer.findById(customerCounteroffer._id);
+            expect(updatedOffer.status).toBe("pending");
+        });
+
+        it("should reject artisan acceptance when travel confirmation is false", async () => {
+            const { job, application, initialOffer } =
+                await createTestScenario(100000);
+
+            initialOffer.status = "superseded";
+            await initialOffer.save();
+
+            const customerCounteroffer = await PriceOffer.create({
+                application: application._id,
+                conversation: initialOffer.conversation,
+                proposedBy: customer._id,
+                amount: 25000,
+                status: "pending",
+                supersedes: initialOffer._id
+            });
+
+            application.currentOffer = customerCounteroffer._id;
+            await application.save();
+
+            const artisanToken = generateToken(artisan._id, "artisan");
+
+            const response = await request(app)
+                .patch(`/api/applications/accept/${application._id}`)
+                .set("Authorization", `Bearer ${artisanToken}`)
+                .send({ confirmTravel: false });
+
+            expect(response.status).toBe(400);
+
+            const updatedJob = await Job.findById(job._id);
+            expect(updatedJob.status).toBe("open");
+            expect(updatedJob.assignedArtisan).toBeNull();
+            expect(updatedJob.travelConfirmation).toBeNull();
+
+            const customerWallet = await Wallet.findOne({
+                user: customer._id
+            });
+            expect(customerWallet.balance).toBe(100000);
+
+            expect(await Escrow.countDocuments({ job: job._id })).toBe(0);
+
+            const updatedApplication = await Application.findById(application._id);
+            expect(updatedApplication.status).toBe("negotiating");
+
+            const updatedOffer = await PriceOffer.findById(customerCounteroffer._id);
+            expect(updatedOffer.status).toBe("pending");
+        });
     });
+
 
     // --------------------------------------------------
     // TEST: ACCEPTANCE MUST USE THE FINAL NEGOTIATED PRICE

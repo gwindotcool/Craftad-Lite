@@ -15,7 +15,7 @@ exports.getUserConversations = async (req, res) => {
                 { artisan: userId }
             ]
         })
-            .populate("job", "title category status")
+            .populate("job", "title category status location")
             .populate("application", "status proposedPrice agreedPrice currentOffer")
             .populate("customer", "fullName role")
             .populate("artisan", "fullName role")
@@ -84,7 +84,7 @@ exports.getOrCreateConversation = async (req, res) => {
 
 
         const application = await Application.findById(applicationId)
-            .populate("job", "customer title status");
+            .populate("job", "customer title status location")
 
         if (!application || !application.job) {
             return res.status(404).json({
@@ -146,7 +146,7 @@ exports.getOrCreateConversation = async (req, res) => {
         }
 
         await conversation.populate([
-            { path: "job", select: "title category status" },
+            { path: "job", select: "title category status location" },
             {
                 path: "application",
                 select: "status proposedPrice agreedPrice currentOffer artisan",

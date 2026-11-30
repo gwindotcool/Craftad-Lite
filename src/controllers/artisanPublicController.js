@@ -151,15 +151,28 @@ exports.updatePublicVisibility = async (req, res) => {
             missingRequirements.push("a professional bio");
         }
 
-        // Service areas
-        if (
-            !Array.isArray(profile.serviceAreas) ||
-            !profile.serviceAreas.some(
+        // Service coverage
+        const hasNewServiceLocations =
+            Array.isArray(profile.serviceLocations) &&
+            profile.serviceLocations.some(
+                item =>
+                    item &&
+                    typeof item.area === "string" &&
+                    item.area.trim().length > 0 &&
+                    Number.isFinite(item.radiusKm) &&
+                    item.radiusKm >= 1 &&
+                    item.radiusKm <= 200
+            );
+
+        const hasLegacyServiceAreas =
+            Array.isArray(profile.serviceAreas) &&
+            profile.serviceAreas.some(
                 area =>
                     typeof area === "string" &&
                     area.trim().length > 0
-            )
-        ) {
+            );
+
+        if (!hasNewServiceLocations && !hasLegacyServiceAreas) {
             missingRequirements.push("at least one service area");
         }
 

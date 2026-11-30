@@ -92,5 +92,19 @@ router.get(
     authorizeRoles("artisan"),
     artisanMediaController.getMyPortfolio
 );
+router.post(
+    "/me/profile-photo",
+    protect,
+    authorizeRoles("artisan"),
+    uploadArtisanImage,
+    artisanMediaController.uploadProfilePhoto
+);
+
+router.delete(
+    "/me/profile-photo",
+    protect,
+    authorizeRoles("artisan"),
+    artisanMediaController.deleteProfilePhoto
+);
 
 module.exports = router;

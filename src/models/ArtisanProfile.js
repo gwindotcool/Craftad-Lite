@@ -8,6 +8,16 @@ const artisanProfileSchema = new mongoose.Schema(
             required: true,
             unique: true
         },
+        profilePhoto: {
+            publicId: {
+                type: String,
+                default: null
+            },
+            url: {
+                type: String,
+                default: null
+            }
+        },
 
         skills: {
             type: [String],
@@ -38,6 +48,26 @@ const artisanProfileSchema = new mongoose.Schema(
             type: Number,
             default: 10,
             min: 1
+        },
+        serviceLocations: {
+            type: [
+                {
+                    _id: false,
+                    area: {
+                        type: String,
+                        required: true,
+                        trim: true,
+                        maxlength: 100
+                    },
+                    radiusKm: {
+                        type: Number,
+                        required: true,
+                        min: 1,
+                        max: 200
+                    }
+                }
+            ],
+            default: []
         },
 
         location: {

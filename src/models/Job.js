@@ -1,6 +1,23 @@
 
 const mongoose = require('mongoose');
-
+const travelConfirmationSchema = new mongoose.Schema(
+    {
+        confirmedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true
+        },
+        confirmedAt: {
+            type: Date,
+            required: true
+        },
+        jobLocation: {
+            type: String,
+            required: true
+        }
+    },
+    { _id: false }
+);
 const jobSchema = new mongoose.Schema({
     customer: {
         type: mongoose.Schema.Types.ObjectId,
@@ -102,7 +119,10 @@ const jobSchema = new mongoose.Schema({
         ref: "ArtisanProfile",
         default: null
     },
-
+    travelConfirmation: {
+        type: travelConfirmationSchema,
+        default: null
+    },
     applicationRevision: {
         type: Number,
         default: 0,
