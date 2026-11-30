@@ -79,6 +79,18 @@ const indexDefinitions = [
         name: "job_1",
         key: { job: 1 },
         options: { unique: true }
+    },
+    {
+        collection: "conversations",
+        name: "application_1",
+        key: { application: 1 },
+        options: { unique: true }
+    },
+    {
+        collection: "conversations",
+        name: "job_1",
+        key: { job: 1 },
+        options: {}
     }
 ];
 
@@ -413,7 +425,10 @@ async function runMigration({
                     );
                 }
             }
-            if (definition.name === "job_1") {
+            if (
+                definition.collection === "reviews" &&
+                definition.name === "job_1"
+            ) {
                 const duplicates = await checkDuplicateFieldValues(
                     collection,
                     "job"

@@ -74,8 +74,8 @@ describe("Production index migration", () => {
         }
     });
 
-    test("exports all nine expected index definitions", () => {
-        expect(indexDefinitions).toHaveLength(9);
+    test("exports all eleven expected index definitions", () => {
+        expect(indexDefinitions).toHaveLength(11);
     });
     expect(indexDefinitions).toContainEqual({
         collection: "artisanprofiles",
@@ -110,7 +110,7 @@ describe("Production index migration", () => {
         ).rejects.toThrow("Wrong database");
     });
 
-    test("creates all nine indexes in apply mode", async () => {
+    test("creates all eleven indexes in apply mode", async () => {
         await runMigration({
             uri,
             applyChanges: true
@@ -431,5 +431,53 @@ describe("Production index migration", () => {
                 unique: true
             }
         )).toThrow("different hidden settings");
+    });
+    test("creates correct conversation indexes and allows multiple conversations per job", async () => {
+        const sharedJobId = new mongoose.Types.ObjectId();
+
+        // These duplicate job references are intentional.
+        await database.collection("conversations").insertMany([
+            {
+                application: new mongoose.Types.ObjectId(),
+                job: sharedJobId
+            },
+            {
+                application: new mongoose.Types.ObjectId(),
+                job: sharedJobId
+            }
+        ]);
+
+        await runMigration({
+            uri,
+            applyChanges: true
+        });
+
+        const applicationIndex = await findIndex(
+            "conversations",
+            "application_1"
+        );
+
+        const jobIndex = await findIndex(
+            "conversations",
+            "job_1"
+        );
+
+        expect(applicationIndex).toBeDefined();
+        expect(applicationIndex.unique).toBe(true);
+
+        expect(jobIndex).toBeDefined();
+        expect(jobIndex.unique).not.toBe(true);
+
+        // A third conversation for the same job must also be allowed.
+        await database.collection("conversations").insertOne({
+            application: new mongoose.Types.ObjectId(),
+            job: sharedJobId
+        });
+
+        const conversationCount = await database
+            .collection("conversations")
+            .countDocuments({ job: sharedJobId });
+
+        expect(conversationCount).toBe(3);
     });
 });
