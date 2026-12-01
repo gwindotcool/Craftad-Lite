@@ -189,6 +189,19 @@ const updateShowcase = async ({
 
     const newFiles = Array.isArray(files) ? files : [];
 
+    const descriptionChanged =
+        cleanDescription !== showcase.description;
+
+    const imagesChanged = newFiles.length > 0;
+
+    // Do not invalidate customer consent when no actual
+    // showcase content has changed.
+    if (!descriptionChanged && !imagesChanged) {
+        throw fail(
+            "No changes were provided. Update the description or replace the images."
+        );
+    }
+
     let replacementMedia = null;
 
     if (newFiles.length > 0) {
@@ -508,6 +521,23 @@ const getCustomerConsentPreview = async ({
     };
 };
 
+const validateConsentReason = (reason) => {
+    if (reason === undefined || reason === null) {
+        return null;
+    }
+
+    if (typeof reason !== "string") {
+        throw fail("Consent reason must be a string.");
+    }
+
+    const cleanReason = reason.trim();
+
+    if (cleanReason.length > 1000) {
+        throw fail("Consent reason cannot exceed 1,000 characters.");
+    }
+
+    return cleanReason || null;
+};
 
 const respondToConsent = async ({
          customerUserId,
@@ -522,6 +552,8 @@ const respondToConsent = async ({
     if (!mongoose.isValidObjectId(showcaseId)) {
         throw fail("Invalid showcase ID.");
     }
+
+    const cleanReason = validateConsentReason(reason);
 
     const showcase = await WorkShowcase.findById(showcaseId);
 
@@ -558,7 +590,7 @@ const respondToConsent = async ({
         decision,
         decidedBy: customerUserId,
         decidedAt,
-        reason: reason?.trim() || null
+        reason: cleanReason
     };
 
     const updated = await WorkShowcase.findOneAndUpdate(
@@ -614,10 +646,10 @@ const respondToConsent = async ({
 };
 
 const withdrawConsent = async ({
-                                   customerUserId,
-                                   showcaseId,
-                                   reason
-                               }) => {
+         customerUserId,
+         showcaseId,
+         reason
+    }) => {
     if (!mongoose.isValidObjectId(showcaseId)) {
         throw fail("Invalid showcase ID.");
     }
@@ -627,6 +659,12 @@ const withdrawConsent = async ({
     if (!showcase) {
         throw fail("Showcase not found.", 404);
     }
+
+    if (!mongoose.isValidObjectId(showcaseId)) {
+        throw fail("Invalid showcase ID.");
+    }
+
+    const cleanReason = validateConsentReason(reason);
 
     if (!sameId(showcase.customer, customerUserId)) {
         throw fail("You cannot withdraw another customer's consent.", 403);
@@ -652,7 +690,10 @@ const withdrawConsent = async ({
             customer: customerUserId,
             status: "published",
             version: snapshot.version,
-            "consentSnapshot.version": snapshot.version
+            "consentSnapshot.version": snapshot.version,
+            "consentSnapshot.description": snapshot.description,
+            "consentSnapshot.mediaAssetIds": snapshot.mediaAssetIds,
+            "consentSnapshot.mediaHashes": snapshot.mediaHashes
         },
         {
             $set: {
@@ -669,7 +710,7 @@ const withdrawConsent = async ({
                     decision: "withdrawn",
                     decidedBy: customerUserId,
                     decidedAt: withdrawnAt,
-                    reason: reason?.trim() || null
+                    reason: cleanReason
                 }
             }
         },

@@ -299,6 +299,53 @@ describe("Work Showcase Service", () => {
                 "Updated completed electrical installation."
             );
         });
+        it("rejects an empty update without invalidating approved consent", async () => {
+            const showcase = await createDraft();
+
+            await approveShowcase(showcase);
+
+            await expect(
+                updateShowcase({
+                    artisanUserId: artisan._id,
+                    showcaseId: showcase._id
+                })
+            ).rejects.toThrow(
+                "No changes were provided. Update the description or replace the images."
+            );
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("published");
+            expect(unchanged.version).toBe(1);
+            expect(unchanged.consentSnapshot.version).toBe(1);
+            expect(unchanged.publishedAt).toBeInstanceOf(Date);
+            expect(
+                mediaService.uploadWorkShowcaseImages
+            ).not.toHaveBeenCalled();
+        });
+
+        it("rejects an unchanged description without invalidating approved consent", async () => {
+            const showcase = await createDraft();
+
+            await approveShowcase(showcase);
+
+            await expect(
+                updateShowcase({
+                    artisanUserId: artisan._id,
+                    showcaseId: showcase._id,
+                    description
+                })
+            ).rejects.toThrow(
+                "No changes were provided. Update the description or replace the images."
+            );
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("published");
+            expect(unchanged.version).toBe(1);
+            expect(unchanged.consentSnapshot.version).toBe(1);
+            expect(unchanged.publishedAt).toBeInstanceOf(Date);
+        });
 
         it("rejects an artisan editing another artisan's showcase", async () => {
             const showcase = await createDraft();
@@ -639,6 +686,45 @@ describe("Work Showcase Service", () => {
                 "The photos do not show the completed work clearly."
             );
         });
+        it("rejects a non-string consent reason", async () => {
+            const showcase = await createDraft();
+            await submitForConsent(showcase);
+
+            await expect(
+                respondToConsent({
+                    customerUserId: customer._id,
+                    showcaseId: showcase._id,
+                    decision: "rejected",
+                    reason: 123
+                })
+            ).rejects.toThrow("Consent reason must be a string.");
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("pending_consent");
+            expect(unchanged.consentHistory).toHaveLength(0);
+        });
+
+        it("rejects a consent reason longer than 1,000 characters", async () => {
+            const showcase = await createDraft();
+            await submitForConsent(showcase);
+
+            await expect(
+                respondToConsent({
+                    customerUserId: customer._id,
+                    showcaseId: showcase._id,
+                    decision: "rejected",
+                    reason: "a".repeat(1001)
+                })
+            ).rejects.toThrow(
+                "Consent reason cannot exceed 1,000 characters."
+            );
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("pending_consent");
+            expect(unchanged.consentHistory).toHaveLength(0);
+        });
 
         it("rejects a decision from another customer", async () => {
             const showcase = await createDraft();
@@ -746,6 +832,118 @@ describe("Work Showcase Service", () => {
                     type: "WORK_SHOWCASE_CONSENT_WITHDRAWN"
                 })
             );
+        });
+        it("rejects withdrawal when the consent snapshot is stale", async () => {
+            const showcase = await createDraft();
+
+            await approveShowcase(showcase);
+
+            const approved = await WorkShowcase.findById(showcase._id);
+            const originalDescription =
+                approved.consentSnapshot.description;
+
+            await WorkShowcase.updateOne(
+                { _id: showcase._id },
+                {
+                    $set: {
+                        "consentSnapshot.description":
+                            "A different consented description."
+                    }
+                }
+            );
+
+            await expect(
+                withdrawConsent({
+                    customerUserId: customer._id,
+                    showcaseId: showcase._id
+                })
+            ).rejects.toThrow(
+                "This showcase does not have active consent."
+            );
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("published");
+            expect(unchanged.consentHistory).toHaveLength(1);
+            expect(unchanged.consentSnapshot.description).toBe(
+                "A different consented description."
+            );
+            expect(unchanged.consentSnapshot.description).not.toBe(
+                originalDescription
+            );
+        });
+
+        it("rejects withdrawal if the atomic update loses a race", async () => {
+            const showcase = await createDraft();
+
+            await approveShowcase(showcase);
+
+            const notificationCountBeforeWithdrawal =
+                createNotification.mock.calls.length;
+
+            const findOneAndUpdateSpy = jest
+
+                .spyOn(WorkShowcase, "findOneAndUpdate")
+                .mockResolvedValueOnce(null);
+
+            try {
+                await expect(
+                    withdrawConsent({
+                        customerUserId: customer._id,
+                        showcaseId: showcase._id
+                    })
+                ).rejects.toThrow(
+                    "Consent has already changed. Refresh and try again."
+                );
+
+                expect(createNotification).toHaveBeenCalledTimes(
+                    notificationCountBeforeWithdrawal
+                );
+
+                const unchanged = await WorkShowcase.findById(showcase._id);
+
+                expect(unchanged.status).toBe("published");
+                expect(unchanged.consentHistory).toHaveLength(1);
+            } finally {
+                findOneAndUpdateSpy.mockRestore();
+            }
+        });
+        it("rejects a non-string withdrawal reason", async () => {
+            const showcase = await createDraft();
+            await approveShowcase(showcase);
+
+            await expect(
+                withdrawConsent({
+                    customerUserId: customer._id,
+                    showcaseId: showcase._id,
+                    reason: 123
+                })
+            ).rejects.toThrow("Consent reason must be a string.");
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("published");
+            expect(unchanged.consentHistory).toHaveLength(1);
+        });
+
+        it("rejects a withdrawal reason longer than 1,000 characters", async () => {
+            const showcase = await createDraft();
+            await approveShowcase(showcase);
+
+            await expect(
+                withdrawConsent({
+                    customerUserId: customer._id,
+                    showcaseId: showcase._id,
+                    reason: "a".repeat(1001)
+                })
+            ).rejects.toThrow(
+                "Consent reason cannot exceed 1,000 characters."
+            );
+
+            const unchanged = await WorkShowcase.findById(showcase._id);
+
+            expect(unchanged.status).toBe("published");
+            expect(unchanged.consentHistory).toHaveLength(1);
         });
 
         it("rejects withdrawal by another customer", async () => {
