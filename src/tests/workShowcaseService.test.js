@@ -1052,6 +1052,33 @@ describe("Work Showcase Service", () => {
                 mediaService.generateWorkShowcasePreviewUrl
             ).not.toHaveBeenCalled();
         });
+        it("fails closed when legacy showcase media is missing", async () => {
+            const showcase = await createDraft();
+
+            await approveShowcase(showcase);
+
+            await WorkShowcase.collection.updateOne(
+                { _id: showcase._id },
+                {
+                    $unset: {
+                        stagedMedia: ""
+                    }
+                }
+            );
+
+            mediaService.generateWorkShowcasePreviewUrl.mockClear();
+
+            const result = await getPublicShowcases({
+                artisanProfileId: artisanProfile._id
+            });
+
+            expect(result.items).toHaveLength(0);
+            expect(result.pagination.total).toBe(0);
+
+            expect(
+                mediaService.generateWorkShowcasePreviewUrl
+            ).not.toHaveBeenCalled();
+        });
 
         it("does not expose showcases when the artisan profile is private", async () => {
             const showcase = await createDraft();

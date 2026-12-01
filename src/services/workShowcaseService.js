@@ -788,7 +788,7 @@ const getPublicShowcases = async ({
                         "$consentSnapshot.mediaAssetIds",
                         {
                             $map: {
-                                input: "$stagedMedia",
+                                input: { $ifNull: ["$stagedMedia", []] },
                                 as: "media",
                                 in: "$$media.assetId"
                             }
@@ -800,7 +800,7 @@ const getPublicShowcases = async ({
                         "$consentSnapshot.mediaHashes",
                         {
                             $map: {
-                                input: "$stagedMedia",
+                                input: { $ifNull: ["$stagedMedia", []] },
                                 as: "media",
                                 in: "$$media.sha256"
                             }
