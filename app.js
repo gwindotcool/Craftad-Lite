@@ -10,6 +10,7 @@ app.set('trust proxy', 1);
 
 const authRoutes = require("./src/routes/authRoutes");
 const artisanRoutes = require("./src/routes/artisanRoutes");
+const workShowcaseRoutes = require("./src/routes/workShowcaseRoutes");
 const jobRoutes = require("./src/routes/jobRoutes");
 const applicationRoutes = require("./src/routes/applicationRoutes");
 const reviewRoutes = require("./src/routes/reviewRoutes");
@@ -102,6 +103,7 @@ app.use("/api/admin/users", adminUserRoutes);
 app.use("/api/admin/verification", adminVerificationRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/artisans", artisanRoutes);
+app.use("/api/work-showcases", workShowcaseRoutes);
 app.use("/api/job", jobRoutes);
 app.use("/api/applications", applicationRoutes);
 app.use("/api/reviews", reviewRoutes);

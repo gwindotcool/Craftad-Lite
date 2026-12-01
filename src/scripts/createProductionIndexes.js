@@ -91,7 +91,32 @@ const indexDefinitions = [
         name: "job_1",
         key: { job: 1 },
         options: {}
-    }
+    },
+    {
+        collection: "workshowcasemediacleanups",
+        name: "publicId_1",
+        key: { publicId: 1 },
+        options: { unique: true }
+    },
+    {
+        collection: "workshowcasemediacleanups",
+        name: "status_1_nextAttemptAt_1_createdAt_1",
+        key: {
+            status: 1,
+            nextAttemptAt: 1,
+            createdAt: 1
+        },
+        options: {}
+    },
+    {
+        collection: "workshowcasemediacleanups",
+        name: "status_1_lockExpiresAt_1",
+        key: {
+            status: 1,
+            lockExpiresAt: 1
+        },
+        options: {}
+    },
 ];
 
 function sameKey(existingKey, expectedKey) {
@@ -278,8 +303,13 @@ async function runMigration({
         );
 
         // PHASE 1: PREFLIGHT
-        // Validate every definition before creating any index.
+        // Validate every definition before creating collections or indexes.
         const indexesToCreate = [];
+        const missingCollectionsToCreate = new Set();
+
+        const OPTIONAL_COLLECTIONS = new Set([
+            "workshowcasemediacleanups"
+        ]);
 
         console.log("\n========== PREFLIGHT ==========");
 
@@ -287,14 +317,35 @@ async function runMigration({
             console.log(`\nCollection: ${definition.collection}`);
             console.log(`Index: ${definition.name}`);
 
-            if (!collectionNames.has(definition.collection)) {
+            const collectionExists = collectionNames.has(
+                definition.collection
+            );
+
+            if (
+                !collectionExists &&
+                !OPTIONAL_COLLECTIONS.has(definition.collection)
+            ) {
                 throw new Error(
                     `Collection ${definition.collection} does not exist.`
                 );
             }
 
+            if (!collectionExists) {
+                missingCollectionsToCreate.add(definition.collection);
+
+                console.log(
+                    "Optional collection is missing; creation deferred until apply:",
+                    definition.collection
+                );
+            }
+
             const collection = database.collection(definition.collection);
-            const existingIndexes = await inspectIndexes(collection);
+
+            // listIndexes on a nonexistent collection would fail.
+            // A missing optional collection is empty by definition.
+            const existingIndexes = collectionExists
+                ? await inspectIndexes(collection)
+                : [];
 
             const sameKeyIndex = existingIndexes.find(index =>
                 sameKey(index.key, definition.key)
@@ -321,7 +372,8 @@ async function runMigration({
             }
 
             // Validate data before scheduling unique indexes for creation.
-            if (definition.name === "publicId_1") {
+            // A missing optional collection has no records to validate yet.
+            if (collectionExists && definition.name === "publicId_1") {
                 const duplicates = await checkDuplicatePublicIds(collection);
 
                 if (duplicates.length > 0) {
@@ -468,6 +520,13 @@ async function runMigration({
 
         // DRY RUN: report what would be created, without changing the database.
         if (!applyChanges) {
+            for (const collectionName of missingCollectionsToCreate) {
+                console.log(
+                    "Missing. Would create collection:",
+                    collectionName
+                );
+            }
+
             for (const { definition } of indexesToCreate) {
                 console.log("Missing. Would create:", definition.name);
             }
@@ -479,6 +538,14 @@ async function runMigration({
         // PHASE 2: APPLY
         // This phase starts only after every preflight check succeeds.
         console.log("\n========== APPLY INDEXES ==========");
+
+        // Create optional collections only after the entire preflight passes.
+        for (const collectionName of missingCollectionsToCreate) {
+            await database.createCollection(collectionName);
+            collectionNames.add(collectionName);
+
+            console.log("Created collection:", collectionName);
+        }
 
         for (const { definition, collection } of indexesToCreate) {
             await collection.createIndex(

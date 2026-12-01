@@ -19,7 +19,7 @@ describe("Production index migration", () => {
 
     const DATABASE_NAME = "craftad_Lite_DB";
 
-    async function prepareCollections() {
+    async function prepareCollections({ omit = [] } = {}) {
         await database.dropDatabase();
 
         const collectionNames = [
@@ -27,11 +27,21 @@ describe("Production index migration", () => {
         ];
 
         for (const name of collectionNames) {
-            await database.createCollection(name);
+            if (!omit.includes(name)) {
+                await database.createCollection(name);
+            }
         }
     }
 
     async function findIndex(collectionName, indexName) {
+        const collections = await database
+            .listCollections({ name: collectionName }, { nameOnly: true })
+            .toArray();
+
+        if (collections.length === 0) {
+            return undefined;
+        }
+
         const indexes = await database
             .collection(collectionName)
             .listIndexes()
@@ -74,8 +84,8 @@ describe("Production index migration", () => {
         }
     });
 
-    test("exports all eleven expected index definitions", () => {
-        expect(indexDefinitions).toHaveLength(11);
+    test("exports all fourteen expected index definitions", () => {
+        expect(indexDefinitions).toHaveLength(14);
     });
     expect(indexDefinitions).toContainEqual({
         collection: "artisanprofiles",
@@ -100,6 +110,126 @@ describe("Production index migration", () => {
         }
     });
 
+    test("dry run tolerates a missing cleanup collection without creating it", async () => {
+        await prepareCollections({
+            omit: ["workshowcasemediacleanups"]
+        });
+
+        await runMigration({
+            uri,
+            applyChanges: false
+        });
+
+        const collections = await database
+            .listCollections({ name: "workshowcasemediacleanups" })
+            .toArray();
+
+        expect(collections).toHaveLength(0);
+
+        const cleanupDefinitions = indexDefinitions.filter(
+            item => item.collection === "workshowcasemediacleanups"
+        );
+
+        for (const definition of cleanupDefinitions) {
+            expect(
+                await findIndex(definition.collection, definition.name)
+            ).toBeUndefined();
+        }
+    });
+
+    test("apply mode creates a missing cleanup collection and its indexes", async () => {
+        await prepareCollections({
+            omit: ["workshowcasemediacleanups"]
+        });
+
+        await runMigration({
+            uri,
+            applyChanges: true
+        });
+
+        const collections = await database
+            .listCollections({ name: "workshowcasemediacleanups" })
+            .toArray();
+
+        expect(collections).toHaveLength(1);
+
+        const cleanupDefinitions = indexDefinitions.filter(
+            item => item.collection === "workshowcasemediacleanups"
+        );
+
+        for (const definition of cleanupDefinitions) {
+            const index = await findIndex(
+                definition.collection,
+                definition.name
+            );
+
+            expect(index).toBeDefined();
+
+            if (definition.options.unique) {
+                expect(index.unique).toBe(true);
+            }
+        }
+    });
+
+    test("does not create a missing cleanup collection when another preflight check fails", async () => {
+        await prepareCollections({
+            omit: ["workshowcasemediacleanups"]
+        });
+
+        await database.collection("transactions").insertMany([
+            {
+                user: "user-1",
+                type: "wallet_fund",
+                reference: "REF-1",
+                idempotencyKey: "duplicate-request"
+            },
+            {
+                user: "user-1",
+                type: "wallet_fund",
+                reference: "REF-2",
+                idempotencyKey: "duplicate-request"
+            }
+        ]);
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow(
+            "Duplicate (user, type, idempotencyKey)"
+        );
+
+        const collections = await database
+            .listCollections({ name: "workshowcasemediacleanups" })
+            .toArray();
+
+        expect(collections).toHaveLength(0);
+
+        for (const definition of indexDefinitions) {
+            expect(
+                await findIndex(definition.collection, definition.name)
+            ).toBeUndefined();
+        }
+    });
+
+    test("still rejects other missing collections before creating any indexes", async () => {
+        await database.dropCollection("jobs");
+
+        await expect(
+            runMigration({
+                uri,
+                applyChanges: true
+            })
+        ).rejects.toThrow(
+            "Collection jobs does not exist"
+        );
+
+        expect(
+            await findIndex("reviews", "artisan_1")
+        ).toBeUndefined();
+    });
+
     test("rejects a database name that does not match the expected database", async () => {
         await expect(
             runMigration({
@@ -110,7 +240,7 @@ describe("Production index migration", () => {
         ).rejects.toThrow("Wrong database");
     });
 
-    test("creates all eleven indexes in apply mode", async () => {
+    test("creates all fourteen indexes in apply mode", async () => {
         await runMigration({
             uri,
             applyChanges: true

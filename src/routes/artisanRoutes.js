@@ -6,6 +6,7 @@ const router = express.Router();
 const artisanController = require("../controllers/artisanController");
 const artisanMediaController = require("../controllers/artisanMediaController");
 const artisanPublicController = require("../controllers/artisanPublicController");
+const workShowcaseController = require("../controllers/workShowcaseController");
 const {submitVerification, getVerificationStatus} = require("../controllers/artisanVerificationController");
 const uploadVerificationDocument = require("../middleware/verificationUpload");
 
@@ -26,6 +27,11 @@ router.get(
 router.get(
     "/public/:artisanId",
     artisanPublicController.getPublicArtisanById
+);
+
+router.get(
+    "/public/:artisanId/work-showcases",
+    workShowcaseController.getArtisanPublicShowcases
 );
 
 // Private artisan profile management.

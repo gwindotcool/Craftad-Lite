@@ -10,7 +10,8 @@
     "seed": "node src/scripts/seeder.js",
     "seed:destroy": "node src/scripts/seeder.js -d",
     "indexes:check": "node src/scripts/createProductionIndexes.js",
-    "indexes:apply": "node src/scripts/createProductionIndexes.js --apply"
+    "indexes:apply": "node src/scripts/createProductionIndexes.js --apply",
+    "cleanup:showcase-media": "node src/scripts/processWorkShowcaseMediaCleanup.js"
   },
   "private": true,
   "dependencies": {
