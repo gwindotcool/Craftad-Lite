@@ -1,5 +1,6 @@
 jest.mock("../models/ArtisanProfile", () => ({
     findOneAndUpdate: jest.fn(),
+    findOne: jest.fn(),
     exists: jest.fn(),
     updateOne: jest.fn()
 }));
@@ -13,7 +14,11 @@ jest.mock("../models/ArtisanMedia", () => ({
 
 jest.mock("../services/artisanMediaService", () => ({
     uploadPortfolioImage: jest.fn(),
-    deletePortfolioImage: jest.fn()
+    deletePortfolioImage: jest.fn(),
+    uploadProfilePhoto: jest.fn(),
+    deleteProfilePhoto: jest.fn(),
+    uploadCoverPhoto: jest.fn(),
+    deleteCoverPhoto: jest.fn()
 }));
 
 const ArtisanProfile = require("../models/ArtisanProfile");
@@ -21,7 +26,11 @@ const ArtisanMedia = require("../models/ArtisanMedia");
 
 const {
     uploadPortfolioImage,
-    deletePortfolioImage
+    deletePortfolioImage,
+    uploadProfilePhoto,
+    deleteProfilePhoto,
+    uploadCoverPhoto,
+    deleteCoverPhoto
 } = require("../services/artisanMediaService");
 
 const controller = require("../controllers/artisanMediaController");
@@ -95,6 +104,14 @@ describe("Artisan portfolio media controller", () => {
         ArtisanMedia.deleteOne.mockResolvedValue({
             deletedCount: 1
         });
+        ArtisanProfile.findOne.mockResolvedValue(null);
+
+        uploadCoverPhoto.mockResolvedValue({
+            publicId: "craftad/artisan-cover-photos/test-cover",
+            url: "https://res.cloudinary.com/demo/image/upload/test-cover.jpg"
+        });
+
+        deleteCoverPhoto.mockResolvedValue({ result: "ok" });
 
         uploadPortfolioImage.mockResolvedValue(uploadedImage);
         deletePortfolioImage.mockResolvedValue(undefined);
@@ -452,6 +469,156 @@ describe("Artisan portfolio media controller", () => {
                 success: false,
                 message: "Unable to retrieve portfolio images."
             });
+        });
+    });
+    describe("artisan cover photo controller", () => {
+        const newCoverPhoto = {
+            publicId: "craftad/artisan-cover-photos/test-cover",
+            url: "https://res.cloudinary.com/demo/image/upload/test-cover.jpg"
+        };
+
+        const createProfile = (coverPhoto = null) => ({
+            coverPhoto: coverPhoto || {
+                publicId: null,
+                url: null
+            },
+            save: jest.fn().mockResolvedValue(true)
+        });
+
+        beforeEach(() => {
+            jest.clearAllMocks();
+
+            uploadCoverPhoto.mockResolvedValue(newCoverPhoto);
+            deleteCoverPhoto.mockResolvedValue({ result: "ok" });
+
+            jest.spyOn(console, "error").mockImplementation(() => {});
+        });
+
+        afterEach(() => {
+            jest.restoreAllMocks();
+        });
+
+        it("uploads a cover photo and saves its metadata", async () => {
+            const profile = createProfile();
+            ArtisanProfile.findOne.mockResolvedValue(profile);
+
+            const req = createUploadRequest();
+            const res = createResponse();
+
+            await controller.uploadCoverPhoto(req, res);
+
+            expect(ArtisanProfile.findOne).toHaveBeenCalledWith({
+                user: ARTISAN_ID
+            });
+            expect(uploadCoverPhoto).toHaveBeenCalledWith(req.file);
+            expect(profile.coverPhoto).toEqual(newCoverPhoto);
+            expect(profile.save).toHaveBeenCalledTimes(1);
+            expect(res.status).toHaveBeenCalledWith(200);
+            expect(res.json).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    success: true,
+                    coverPhoto: { url: newCoverPhoto.url }
+                })
+            );
+        });
+
+        it("deletes the previous cover after a successful replacement", async () => {
+            const oldCover = {
+                publicId: "craftad/artisan-cover-photos/old-cover",
+                url: "https://res.cloudinary.com/demo/image/upload/old-cover.jpg"
+            };
+
+            const profile = createProfile(oldCover);
+            ArtisanProfile.findOne.mockResolvedValue(profile);
+
+            const req = createUploadRequest();
+            const res = createResponse();
+
+            await controller.uploadCoverPhoto(req, res);
+
+            expect(profile.save).toHaveBeenCalledTimes(1);
+            expect(deleteCoverPhoto).toHaveBeenCalledWith(oldCover);
+            expect(res.status).toHaveBeenCalledWith(200);
+        });
+
+        it("cleans up the new upload when saving the profile fails", async () => {
+            const profile = createProfile();
+            profile.save.mockRejectedValue(new Error("Database failure"));
+
+            ArtisanProfile.findOne.mockResolvedValue(profile);
+
+            const req = createUploadRequest();
+            const res = createResponse();
+
+            await controller.uploadCoverPhoto(req, res);
+
+            expect(deleteCoverPhoto).toHaveBeenCalledWith(newCoverPhoto);
+            expect(res.status).toHaveBeenCalledWith(500);
+        });
+
+        it("returns cleanupPending when deleting the old cover fails", async () => {
+            const oldCover = {
+                publicId: "craftad/artisan-cover-photos/old-cover",
+                url: "https://res.cloudinary.com/demo/image/upload/old-cover.jpg"
+            };
+
+            const profile = createProfile(oldCover);
+            ArtisanProfile.findOne.mockResolvedValue(profile);
+
+            deleteCoverPhoto.mockRejectedValue(
+                new Error("Cloudinary unavailable")
+            );
+
+            const req = createUploadRequest();
+            const res = createResponse();
+
+            await controller.uploadCoverPhoto(req, res);
+
+            expect(profile.coverPhoto).toEqual(newCoverPhoto);
+            expect(res.status).toHaveBeenCalledWith(200);
+            expect(res.json).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    success: true,
+                    cleanupPending: true
+                })
+            );
+        });
+
+        it("removes the cover photo from the profile", async () => {
+            const oldCover = {
+                publicId: "craftad/artisan-cover-photos/old-cover",
+                url: "https://res.cloudinary.com/demo/image/upload/old-cover.jpg"
+            };
+
+            const profile = createProfile(oldCover);
+            ArtisanProfile.findOne.mockResolvedValue(profile);
+
+            const req = createDeleteRequest();
+            const res = createResponse();
+
+            await controller.deleteCoverPhoto(req, res);
+
+            expect(profile.coverPhoto).toEqual({
+                publicId: null,
+                url: null
+            });
+            expect(profile.save).toHaveBeenCalledTimes(1);
+            expect(deleteCoverPhoto).toHaveBeenCalledWith(oldCover);
+            expect(res.status).toHaveBeenCalledWith(200);
+        });
+
+        it("returns 404 when no cover photo exists", async () => {
+            const profile = createProfile();
+            ArtisanProfile.findOne.mockResolvedValue(profile);
+
+            const req = createDeleteRequest();
+            const res = createResponse();
+
+            await controller.deleteCoverPhoto(req, res);
+
+            expect(profile.save).not.toHaveBeenCalled();
+            expect(deleteCoverPhoto).not.toHaveBeenCalled();
+            expect(res.status).toHaveBeenCalledWith(404);
         });
     });
 });

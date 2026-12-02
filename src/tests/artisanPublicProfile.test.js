@@ -748,6 +748,26 @@ describe("Public Artisan Profile Service", () => {
             expect(result.reviews[0].reviewer).toBe("Customer");
             expect(result.portfolio).toHaveLength(1);
         });
+        it("exposes the cover photo URL without exposing its Cloudinary public ID", async () => {
+            profile.coverPhoto = {
+                publicId: "craftad/artisan-cover-photos/public-test-cover",
+                url: "https://example.com/artisan-cover.jpg"
+            };
+
+            await profile.save();
+
+            const result = await getPublicArtisanById(
+                artisan._id.toString()
+            );
+
+            expect(result.coverPhoto).toEqual({
+                url: "https://example.com/artisan-cover.jpg"
+            });
+
+            expect(result.coverPhoto).not.toHaveProperty("publicId");
+            expect(JSON.stringify(result))
+                .not.toContain("craftad/artisan-cover-photos");
+        });
 
         it("does not return a profile when the artisan has disabled public visibility", async () => {
             profile.isPublic = false;

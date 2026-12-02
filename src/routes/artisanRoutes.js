@@ -112,5 +112,25 @@ router.delete(
     authorizeRoles("artisan"),
     artisanMediaController.deleteProfilePhoto
 );
+router.post(
+    "/me/cover-photo",
+    protect,
+    authorizeRoles("artisan"),
+    (req, res, next) =>
+        uploadArtisanImage(
+            req,
+            res,
+            next,
+            "Please select a cover photo."
+        ),
+    artisanMediaController.uploadCoverPhoto
+);
+
+router.delete(
+    "/me/cover-photo",
+    protect,
+    authorizeRoles("artisan"),
+    artisanMediaController.deleteCoverPhoto
+);
 
 module.exports = router;

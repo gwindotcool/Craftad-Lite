@@ -161,4 +161,46 @@ describe("GET /api/artisans/me/portfolio", () => {
         expect(media).not.toHaveProperty("resourceType");
         expect(media).not.toHaveProperty("format");
     });
+    describe("Artisan cover photo routes", () => {
+        it("rejects unauthenticated cover photo uploads", async () => {
+            const response = await request(app)
+                .post("/api/artisans/me/cover-photo");
+
+            expect(response.status).toBe(401);
+        });
+
+        it("rejects customers attempting to upload a cover photo", async () => {
+            const response = await request(app)
+                .post("/api/artisans/me/cover-photo")
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(response.status).toBe(403);
+        });
+
+        it("rejects unauthenticated cover photo deletion", async () => {
+            const response = await request(app)
+                .delete("/api/artisans/me/cover-photo");
+
+            expect(response.status).toBe(401);
+        });
+
+        it("rejects customers attempting to delete a cover photo", async () => {
+            const response = await request(app)
+                .delete("/api/artisans/me/cover-photo")
+                .set("Authorization", `Bearer ${customerToken}`);
+
+            expect(response.status).toBe(403);
+        });
+
+        it("allows an authenticated artisan to reach the cover photo upload controller", async () => {
+            const response = await request(app)
+                .post("/api/artisans/me/cover-photo")
+                .set("Authorization", `Bearer ${artisanToken}`);
+
+            expect(response.status).toBe(400);
+            expect(response.body.message).toBe(
+                "Please select a cover photo."
+            );
+        });
+    });
 });

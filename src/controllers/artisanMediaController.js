@@ -7,7 +7,9 @@ const {
     uploadPortfolioImage,
     deletePortfolioImage,
     uploadProfilePhoto,
-    deleteProfilePhoto
+    deleteProfilePhoto,
+    uploadCoverPhoto,
+    deleteCoverPhoto
 } = require("../services/artisanMediaService");
 
 const MAX_PORTFOLIO_IMAGES = 10;
@@ -363,6 +365,143 @@ exports.deleteProfilePhoto = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Unable to remove your profile photo."
+        });
+    }
+};
+// Upload or replace the artisan's cover photo.
+exports.uploadCoverPhoto = async (req, res) => {
+    const artisanUserId = req.user.id;
+    let uploadedPhoto = null;
+
+    try {
+        if (!req.file) {
+            return res.status(400).json({
+                success: false,
+                message: "Please select a cover photo."
+            });
+        }
+
+        const profile = await ArtisanProfile.findOne({
+            user: artisanUserId
+        });
+
+        if (!profile) {
+            return res.status(404).json({
+                success: false,
+                message: "Create your artisan profile before uploading a cover photo."
+            });
+        }
+
+        const oldPhoto = profile.coverPhoto?.publicId
+            ? {
+                publicId: profile.coverPhoto.publicId,
+                url: profile.coverPhoto.url
+            }
+            : null;
+
+        uploadedPhoto = await uploadCoverPhoto(req.file);
+
+        profile.coverPhoto = uploadedPhoto;
+        await profile.save();
+
+        let cleanupPending = false;
+
+        if (oldPhoto?.publicId) {
+            try {
+                await deleteCoverPhoto(oldPhoto);
+            } catch (cleanupError) {
+                cleanupPending = true;
+                console.error("Old cover photo cleanup failed:", cleanupError);
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            cleanupPending,
+            message: cleanupPending
+                ? "Cover photo updated. Old image cleanup is pending."
+                : "Cover photo updated successfully.",
+            coverPhoto: {
+                url: profile.coverPhoto.url
+            }
+        });
+    } catch (error) {
+        if (uploadedPhoto) {
+            try {
+                await deleteCoverPhoto(uploadedPhoto);
+            } catch (cleanupError) {
+                console.error("New cover photo cleanup failed:", cleanupError);
+            }
+        }
+
+        console.error("Cover photo upload error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to update your cover photo."
+        });
+    }
+};
+
+// Remove the artisan's cover photo.
+exports.deleteCoverPhoto = async (req, res) => {
+    const artisanUserId = req.user.id;
+
+    try {
+        const profile = await ArtisanProfile.findOne({
+            user: artisanUserId
+        });
+
+        if (!profile) {
+            return res.status(404).json({
+                success: false,
+                message: "Artisan profile not found."
+            });
+        }
+
+        const oldPhoto = profile.coverPhoto?.publicId
+            ? {
+                publicId: profile.coverPhoto.publicId,
+                url: profile.coverPhoto.url
+            }
+            : null;
+
+        if (!oldPhoto) {
+            return res.status(404).json({
+                success: false,
+                message: "No cover photo exists."
+            });
+        }
+
+        profile.coverPhoto = {
+            publicId: null,
+            url: null
+        };
+
+        await profile.save();
+
+        let cleanupPending = false;
+
+        try {
+            await deleteCoverPhoto(oldPhoto);
+        } catch (cleanupError) {
+            cleanupPending = true;
+            console.error("Cover photo deletion cleanup failed:", cleanupError);
+        }
+
+        return res.status(200).json({
+            success: true,
+            cleanupPending,
+            message: cleanupPending
+                ? "Cover photo removed. Storage cleanup is pending."
+                : "Cover photo removed successfully."
+        });
+    } catch (error) {
+        console.error("Cover photo deletion error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to remove your cover photo."
         });
     }
 };

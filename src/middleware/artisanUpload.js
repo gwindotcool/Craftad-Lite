@@ -69,14 +69,19 @@ const upload = multer({
     }
 }).single("image");
 
-const uploadArtisanImage = (req, res, next) => {
+const uploadArtisanImage = (
+    req,
+    res,
+    next,
+    missingFileMessage = "A portfolio image is required."
+) => {
     upload(req, res, (error) => {
         if (error) {
             if (error instanceof multer.MulterError) {
                 error.statusCode = 400;
 
                 if (error.code === "LIMIT_FILE_SIZE") {
-                    error.message = "Portfolio images must be 5 MB or smaller.";
+                    error.message = "Images must be 5 MB or smaller.";
                 }
 
                 if (error.code === "LIMIT_FILE_COUNT") {
@@ -88,9 +93,7 @@ const uploadArtisanImage = (req, res, next) => {
         }
 
         if (!req.file) {
-            const missingFileError = new Error(
-                "A portfolio image is required."
-            );
+            const missingFileError = new Error(missingFileMessage);
 
             missingFileError.statusCode = 400;
             return next(missingFileError);

@@ -18,6 +18,16 @@ const artisanProfileSchema = new mongoose.Schema(
                 default: null
             }
         },
+        coverPhoto: {
+            publicId: {
+                type: String,
+                default: null
+            },
+            url: {
+                type: String,
+                default: null
+            }
+        },
 
         skills: {
             type: [String],

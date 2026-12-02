@@ -809,6 +809,9 @@ exports.getPublicArtisanById = async (artisanId) => {
             reviewMetrics,
             isIdentityVerified: Boolean(verification)
         }),
+        coverPhoto: profile.coverPhoto?.url
+            ? { url: profile.coverPhoto.url }
+            : null,
         reviews: reviews.map(serializePublicReview),
         portfolio: portfolio.map(serializePortfolioMedia)
     };
