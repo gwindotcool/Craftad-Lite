@@ -11,7 +11,8 @@ jest.mock("../services/workShowcaseService", () => ({
     getCustomerConsentPreview: jest.fn(),
     respondToConsent: jest.fn(),
     withdrawConsent: jest.fn(),
-    getPublicShowcases: jest.fn()
+    getPublicShowcases: jest.fn(),
+    getArtisanShowcases: jest.fn(),
 }));
 
 const request = require("supertest");
@@ -118,6 +119,69 @@ describe("Work Showcase Routes", () => {
     });
 
     describe("Artisan endpoints", () => {
+        it("requires authentication to list an artisan's showcases", async () => {
+            const response = await request(app)
+                .get("/api/work-showcases/mine");
+
+            expect(response.status).toBe(401);
+            expect(showcaseService.getArtisanShowcases).not.toHaveBeenCalled();
+        });
+
+        it("rejects customers attempting to list artisan showcases", async () => {
+            const response = await request(app)
+                .get("/api/work-showcases/mine")
+                .set("Authorization", `Bearer ${createToken(customer)}`);
+
+            expect(response.status).toBe(403);
+            expect(showcaseService.getArtisanShowcases).not.toHaveBeenCalled();
+        });
+
+        it("allows an artisan to list their own showcases", async () => {
+            showcaseService.getArtisanShowcases.mockResolvedValue({
+                items: [
+                    {
+                        id: new mongoose.Types.ObjectId(),
+                        description: "Completed electrical installation.",
+                        status: "pending_consent",
+                        mediaCount: 1,
+                        job: {
+                            id: new mongoose.Types.ObjectId(),
+                            title: "Electrical repair",
+                            category: "electrician",
+                            location: "Lagos",
+                            status: "customer_confirmed"
+                        },
+                        images: [
+                            {
+                                url: "https://example.com/signed-image",
+                                expiresInSeconds: 300
+                            }
+                        ]
+                    }
+                ],
+                pagination: {
+                    page: 1,
+                    limit: 10,
+                    total: 1,
+                    pages: 1
+                }
+            });
+
+            const response = await request(app)
+                .get("/api/work-showcases/mine?page=1&limit=10")
+                .set("Authorization", `Bearer ${createToken(artisan)}`);
+
+            expect(response.status).toBe(200);
+            expect(response.body.success).toBe(true);
+            expect(response.body.items).toHaveLength(1);
+
+            expect(showcaseService.getArtisanShowcases)
+                .toHaveBeenCalledWith({
+                    artisanUserId: artisan._id.toString(),
+                    page: "1",
+                    limit: "10"
+                });
+        });
         it("requires authentication to create a showcase", async () => {
             const response = await request(app)
                 .post("/api/work-showcases");

@@ -9,6 +9,7 @@ const {
     getCustomerConsentPreview,
     respondToConsent,
     withdrawConsent,
+    getArtisanShowcases,
     getPublicShowcases
 } = require("../services/workShowcaseService");
 
@@ -107,6 +108,27 @@ const requestCustomerConsent = async (req, res) => {
             res,
             error,
             "Unable to request customer consent."
+        );
+    }
+};
+// ARTISAN: list the signed-in artisan's own work showcases.
+const getMyShowcases = async (req, res) => {
+    try {
+        const result = await getArtisanShowcases({
+            artisanUserId: req.user.id,
+            page: req.query.page,
+            limit: req.query.limit
+        });
+
+        return res.status(200).json({
+            success: true,
+            ...result
+        });
+    } catch (error) {
+        return sendError(
+            res,
+            error,
+            "Unable to retrieve your work showcases."
         );
     }
 };
@@ -254,6 +276,7 @@ module.exports = {
     create,
     update,
     requestCustomerConsent,
+    getMyShowcases,
     getMyConsentRequests,
     getConsentPreview,
     respondToCustomerConsent,

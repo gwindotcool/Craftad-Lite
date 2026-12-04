@@ -739,7 +739,75 @@ const withdrawConsent = async ({
     return updated;
 };
 
+const getArtisanShowcases = async ({
+                                       artisanUserId,
+                                       page = 1,
+                                       limit = 10
+                                   }) => {
+    if (!mongoose.isValidObjectId(artisanUserId)) {
+        throw fail("Invalid artisan ID.");
+    }
 
+    const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
+    const safeLimit = Math.min(
+        20,
+        Math.max(1, Number.parseInt(limit, 10) || 10)
+    );
+
+    const filter = {
+        artisan: artisanUserId
+    };
+
+    const [showcases, total] = await Promise.all([
+        WorkShowcase.find(filter)
+            .sort({ updatedAt: -1 })
+            .skip((safePage - 1) * safeLimit)
+            .limit(safeLimit)
+            .select(
+                "job description status version stagedMedia consentRequestedAt publishedAt withdrawnAt createdAt updatedAt"
+            )
+            .populate({
+                path: "job",
+                select: "title category location status"
+            })
+            .lean(),
+        WorkShowcase.countDocuments(filter)
+    ]);
+
+    return {
+        items: showcases.map((showcase) => ({
+            id: showcase._id,
+            description: showcase.description,
+            status: showcase.status,
+            version: showcase.version,
+            mediaCount: showcase.stagedMedia?.length || 0,
+            consentRequestedAt: showcase.consentRequestedAt || null,
+            publishedAt: showcase.publishedAt || null,
+            withdrawnAt: showcase.withdrawnAt || null,
+            createdAt: showcase.createdAt,
+            updatedAt: showcase.updatedAt,
+            job: showcase.job
+                ? {
+                    id: showcase.job._id,
+                    title: showcase.job.title,
+                    category: showcase.job.category,
+                    location: showcase.job.location,
+                    status: showcase.job.status
+                }
+                : null,
+            images: (showcase.stagedMedia || []).map((media) => ({
+                url: generateWorkShowcasePreviewUrl(media),
+                expiresInSeconds: 300
+            }))
+        })),
+        pagination: {
+            page: safePage,
+            limit: safeLimit,
+            total,
+            pages: Math.ceil(total / safeLimit)
+        }
+    };
+};
 const getPublicShowcases = async ({
          artisanProfileId,
          page = 1,
@@ -857,5 +925,6 @@ module.exports = {
     getCustomerConsentPreview,
     respondToConsent,
     withdrawConsent,
+    getArtisanShowcases,
     getPublicShowcases
 };

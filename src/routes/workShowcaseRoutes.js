@@ -36,6 +36,12 @@ router.get(
     authorizeRoles("customer"),
     workShowcaseController.getMyConsentRequests
 );
+router.get(
+    "/mine",
+    protect,
+    authorizeRoles("artisan"),
+    workShowcaseController.getMyShowcases
+);
 
 router.get(
     "/:showcaseId/consent-preview",

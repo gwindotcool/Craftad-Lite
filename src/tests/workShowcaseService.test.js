@@ -30,6 +30,7 @@ const {
     getCustomerConsentPreview,
     respondToConsent,
     withdrawConsent,
+    getArtisanShowcases,
     getPublicShowcases
 } = require("../services/workShowcaseService");
 
@@ -269,6 +270,160 @@ describe("Work Showcase Service", () => {
             } finally {
                 createSpy.mockRestore();
             }
+        });
+    });
+    describe("getArtisanShowcases", () => {
+        it("returns only the signed-in artisan's showcases with safe job details", async () => {
+            const showcase = await createDraft();
+
+            const result = await getArtisanShowcases({
+                artisanUserId: artisan._id
+            });
+
+            expect(result.items).toHaveLength(1);
+
+            const item = result.items[0];
+
+            expect(item.id.toString()).toBe(showcase._id.toString());
+            expect(item.status).toBe("draft");
+            expect(item.description).toBe(description);
+            expect(item.mediaCount).toBe(1);
+
+            expect(item.job).toEqual({
+                id: job._id,
+                title: job.title,
+                category: job.category,
+                location: job.location,
+                status: job.status
+            });
+
+            expect(item.images).toEqual([
+                {
+                    url: "https://preview.test/asset-001",
+                    expiresInSeconds: 300
+                }
+            ]);
+
+            expect(item).not.toHaveProperty("customer");
+            expect(item).not.toHaveProperty("artisan");
+            expect(item).not.toHaveProperty("artisanProfile");
+            expect(item).not.toHaveProperty("stagedMedia");
+            expect(item).not.toHaveProperty("consentHistory");
+
+            expect(result.pagination).toEqual({
+                page: 1,
+                limit: 10,
+                total: 1,
+                pages: 1
+            });
+        });
+
+        it("does not return another artisan's showcases", async () => {
+            await createDraft();
+
+            const anotherArtisan = await User.create({
+                fullName: "Another Artisan",
+                email: "another-showcase-artisan@test.com",
+                password: "password123",
+                role: "artisan"
+            });
+
+            const anotherArtisanProfile = await ArtisanProfile.create({
+                user: anotherArtisan._id,
+                skills: ["Plumbing"],
+                yearsOfExperience: 3,
+                isPublic: true,
+                location: {
+                    type: "Point",
+                    coordinates: [3.3792, 6.5244]
+                }
+            });
+
+            const anotherJob = await Job.create({
+                customer: customer._id,
+                title: "Plumbing repair",
+                description: "Repair a damaged plumbing connection",
+                category: "plumber",
+                location: "Lagos",
+                status: "customer_confirmed",
+                assignedArtisan: anotherArtisanProfile._id,
+                verifiedWork: {
+                    isVerified: true,
+                    verifiedAt: new Date(),
+                    escrow: new mongoose.Types.ObjectId(),
+                    payoutTransaction: new mongoose.Types.ObjectId()
+                }
+            });
+
+            await WorkShowcase.create({
+                job: anotherJob._id,
+                customer: customer._id,
+                artisan: anotherArtisan._id,
+                artisanProfile: anotherArtisanProfile._id,
+                description,
+                stagedMedia: media,
+                status: "draft",
+                version: 1
+            });
+
+            const result = await getArtisanShowcases({
+                artisanUserId: artisan._id
+            });
+
+            expect(result.items).toHaveLength(1);
+            expect(result.pagination.total).toBe(1);
+            expect(result.items[0].job.title).toBe("Electrical repair");
+        });
+        it("caps pagination at 20 and reports the correct totals", async () => {
+            for (let i = 0; i < 25; i += 1) {
+                const showcaseJob = await Job.create({
+                    customer: customer._id,
+                    title: `Electrical repair ${i}`,
+                    description: "Electrical installation work",
+                    category: "electrician",
+                    location: "Lagos",
+                    status: "paid",
+                    assignedArtisan: artisanProfile._id,
+                    verifiedWork: {
+                        isVerified: true,
+                        verifiedAt: new Date(),
+                        escrow: new mongoose.Types.ObjectId(),
+                        payoutTransaction: new mongoose.Types.ObjectId()
+                    }
+                });
+
+                await WorkShowcase.create({
+                    job: showcaseJob._id,
+                    customer: customer._id,
+                    artisan: artisan._id,
+                    artisanProfile: artisanProfile._id,
+                    description,
+                    stagedMedia: [],
+                    status: "draft",
+                    version: 1
+                });
+            }
+
+            const result = await getArtisanShowcases({
+                artisanUserId: artisan._id,
+                page: 1,
+                limit: 100
+            });
+
+            expect(result.items).toHaveLength(20);
+            expect(result.pagination).toEqual({
+                page: 1,
+                limit: 20,
+                total: 25,
+                pages: 2
+            });
+        });
+        it("rejects an invalid artisan ID", async () => {
+            await expect(
+                getArtisanShowcases({
+                    artisanUserId: "invalid-id"
+                })
+            ).rejects.toThrow("Invalid artisan ID.");
         });
     });
 
@@ -1097,6 +1252,57 @@ describe("Work Showcase Service", () => {
             ).rejects.toThrow(
                 "Public artisan profile not found."
             );
+        });
+        it("never exposes drafts, pending consent, or rejected showcases publicly", async () => {
+            const statuses = [
+                "draft",
+                "pending_consent",
+                "rejected"
+            ];
+
+            for (const [index, status] of statuses.entries()) {
+                const showcaseJob = await Job.create({
+                    customer: customer._id,
+                    title: `Showcase test job ${index}`,
+                    description: "Electrical installation work",
+                    category: "electrician",
+                    location: "Lagos",
+                    status: "paid",
+                    assignedArtisan: artisanProfile._id,
+                    verifiedWork: {
+                        isVerified: true,
+                        verifiedAt: new Date(),
+                        escrow: new mongoose.Types.ObjectId(),
+                        payoutTransaction: new mongoose.Types.ObjectId()
+                    }
+                });
+
+                await WorkShowcase.create({
+                    job: showcaseJob._id,
+                    customer: customer._id,
+                    artisan: artisan._id,
+                    artisanProfile: artisanProfile._id,
+                    description,
+                    stagedMedia: media,
+                    status,
+                    version: 1,
+                    consentRequestedAt:
+                        status === "pending_consent" ? new Date() : null
+                });
+            }
+
+            mediaService.generateWorkShowcasePreviewUrl.mockClear();
+
+            const result = await getPublicShowcases({
+                artisanProfileId: artisanProfile._id
+            });
+
+            expect(result.items).toHaveLength(0);
+            expect(result.pagination.total).toBe(0);
+
+            expect(
+                mediaService.generateWorkShowcasePreviewUrl
+            ).not.toHaveBeenCalled();
         });
 
         it("clamps pagination values to safe limits", async () => {
